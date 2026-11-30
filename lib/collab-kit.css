@@ -1,0 +1,227 @@
+/*
+ * Shared chrome styles for createCollabKit (collab-kit.js) — the Topbar
+ * (document name · save-state · reactbar · presence/follow · share · ⋯ menu ·
+ * Save-as / Version-history dialogs), plus the optional Cursors / Reactions /
+ * Comments overlays. Lifted verbatim from collab-board's inline styles (the
+ * kit's original home) and namespaced under `.ckit` so a vanilla host widget
+ * (deck / tracker / guitarro) can mount the kit's React chrome WITHOUT its own
+ * dark theme leaking in or its own `.menu` / `.avatar` class names colliding.
+ *
+ * USAGE: wrap the element you mount the Topbar into in `class="ckit"` (the
+ * menus + fixed dialog overlays are DOM-descendants of `.topbar`, so they
+ * inherit the scope). To use Cursors / Reactions / Comments, put `ckit` on
+ * their overlay container too.
+ *
+ * Light chrome by design (matches docs/board/video). The host widget's own
+ * surface keeps its own look; this is just the collaboration header.
+ */
+.ckit {
+  --line: #e6e7eb; --line2: #eef0f3; --txt: #1f2430; --muted: #6b7280;
+  --soft: #f4f5f7; --accent: #9747ff; --accent2: #7c3aed;
+  --shadow: 0 6px 24px rgba(20, 23, 38, .12); --shadow-sm: 0 2px 8px rgba(20, 23, 38, .08);
+}
+.ckit .spacer { flex: 1 1 auto; }
+.ckit button { font: inherit; color: inherit; cursor: pointer; border: none; background: none; }
+.ckit .fatal { color: #dc2626; }
+
+/* ---- topbar ---- */
+.ckit .topbar { display: flex; align-items: center; gap: 10px; padding: 7px 12px; z-index: 6;
+  background: #fff; color: var(--txt); border-bottom: 1px solid var(--line2);
+  font: 13px/1.45 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; }
+.ckit .board-name { font-weight: 700; letter-spacing: -.2px; padding: 4px 8px; border-radius: 8px; cursor: text;
+  max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ckit .board-name:hover { background: var(--soft); }
+.ckit .board-name.editing { font: inherit; font-weight: 700; font-size: 13px; border: 1px solid var(--accent); background: #fff; outline: none; max-width: 240px; }
+.ckit .savestate { font-size: 12px; font-weight: 600; color: var(--muted); padding: 3px 9px; border-radius: 999px; background: var(--soft); white-space: nowrap; }
+.ckit .savestate.saving { color: var(--accent2); } .ckit .savestate.dirty { color: #d97706; } .ckit .savestate.error { color: #dc2626; }
+.ckit .tb-btn { padding: 7px 13px; border-radius: 9px; background: var(--soft); font-weight: 600; color: var(--txt); }
+.ckit .tb-btn:hover { background: #ebedf1; }
+/* The comments button carries a count beside its glyph. As two inline boxes
+   the digit sat on the text baseline and the icon on its own, so the number
+   rode low against the speech bubble. Both are flex children now, centred on
+   one line, with tabular digits so 9 and 10 do not shift the button. */
+.ckit .tb-btn.tb-comments { display: inline-flex; align-items: center; gap: 5px; line-height: 1; }
+.ckit .tb-btn.tb-comments .tb-badge { font-size: 12px; font-weight: 700;
+  font-variant-numeric: tabular-nums; line-height: 1; }
+/* Icon-only buttons had the same baseline bug in the other direction: with
+   nothing but a glyph inside an inline-block, the button grew a full LINE
+   BOX around it (35px against the row's 28-33px siblings) and the icon rode
+   ~2px above the button's own centre. Flex-centre it: the box shrinks to
+   icon + padding and the glyph sits dead centre. */
+.ckit .tb-btn.menu-btn { display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+.ckit .tb-btn.share { background: var(--soft); color: var(--txt); display: inline-flex; align-items: center; gap: 5px; }
+.ckit .tb-btn.share:hover { background: var(--line); }
+.ckit .tb-btn.share.ok { background: #16a34a; color: #fff; }
+.ckit .presence { display: flex; align-items: center; padding: 3px 5px; border-radius: 999px; cursor: pointer; }
+.ckit .presence:hover { background: var(--soft); }
+.ckit .avatar { position: relative; display: inline-grid; place-items: center; border-radius: 999px; background: var(--ac, #9aa0aa);
+  color: #fff; font-weight: 700; overflow: hidden; flex: none; box-shadow: 0 1px 3px rgba(0, 0, 0, .18); }
+.ckit .avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ckit .av { width: 28px; height: 28px; margin-left: -7px; border: 2px solid #fff; font-size: 11px; }
+.ckit .av:first-child { margin-left: 0; }
+/* following ring lives in the injected styles (.avatar.following) — no outline here */
+.ckit .av.more { display: grid; place-items: center; background: var(--soft); color: var(--muted); font-size: 10px; font-weight: 700;
+  border: 2px solid #fff; border-radius: 999px; box-shadow: 0 1px 3px rgba(0, 0, 0, .18); }
+.ckit .menu-kbd { float: right; color: var(--muted); font-size: 11px; letter-spacing: .5px; }
+
+/* ---- menus ---- */
+.ckit .menu-wrap { position: relative; }
+.ckit .menu { position: absolute; right: 0; top: 116%; background: #fff; border: 1px solid var(--line);
+  border-radius: 12px; padding: 6px; min-width: 200px; z-index: 30; box-shadow: var(--shadow); color: var(--txt); }
+.ckit .menu button { display: block; width: 100%; text-align: left; padding: 9px 11px; border-radius: 9px; font-weight: 500; }
+.ckit .menu button:hover { background: var(--soft); }
+.ckit .users-menu { min-width: 226px; }
+
+/* ---- comments menu (cfg.commentsMenu) ----
+   These classes existed in the markup but never had a stylesheet, so the menu
+   inherited `.menu button { display:block; width:100% }` and collapsed into a
+   column: the author's name ran into the timestamp, and Resolve and Delete
+   stacked full-width under every thread. */
+.ckit .comments-menu { min-width: 320px; max-width: 360px; padding: 8px; }
+.ckit .cm-head { display: flex; align-items: center; gap: 8px; padding: 2px 4px 8px; }
+.ckit .cm-title { font-weight: 700; font-size: 13px; }
+.ckit .cm-filter { display: inline-flex; gap: 2px; background: var(--soft); border-radius: 8px; padding: 2px; }
+.ckit .cm-filter button { display: inline-block; width: auto; padding: 4px 10px; font-size: 12px;
+  border-radius: 6px; font-weight: 500; }
+.ckit .cm-filter button.on { background: #fff; font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.ckit .cm-list { display: grid; gap: 2px; max-height: 320px; overflow-y: auto; }
+.ckit .cm-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 9px;
+  padding: 8px; border-radius: 9px; cursor: pointer; }
+.ckit .cm-row:hover { background: var(--soft); }
+.ckit .cm-row.resolved { opacity: .6; }
+.ckit .cm-main { min-width: 0; display: grid; gap: 2px; }
+.ckit .cm-rowhead { display: flex; align-items: baseline; gap: 6px; }
+.ckit .cm-name { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ckit .cm-time { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.ckit .cm-text { font-size: 13px; line-height: 1.4; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.ckit .cm-meta { display: flex; flex-wrap: wrap; gap: 4px; }
+.ckit .cm-tag { font-size: 10px; color: var(--muted); background: var(--soft); border-radius: 999px; padding: 1px 7px; }
+.ckit .cm-tag.done { color: #1f6f5c; }
+.ckit .cm-actions { display: flex; gap: 2px; opacity: 0; transition: opacity 120ms ease; }
+.ckit .cm-row:hover .cm-actions, .ckit .cm-row:focus-within .cm-actions { opacity: 1; }
+.ckit .cm-actions button { display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; padding: 0; border-radius: 7px; }
+.ckit .cm-actions button.danger:hover { background: #fdecec; color: #9e3535; }
+.ckit .cm-empty { padding: 10px 6px 12px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.ckit .menu-lbl { padding: 7px 11px 4px; font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+.ckit .user-row { display: flex; align-items: center; gap: 9px; padding: 6px 11px; }
+.ckit .user-row .av { margin: 0; width: 26px; height: 26px; box-shadow: none; }
+.ckit .user-name { flex: 1; font-weight: 500; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* follow-eye / user-main / user-sub styles live in the kit's INJECTED style
+   block (collab-kit.js injectAgentStyles) — apps like docs never load this
+   file, so presence-row styling must not depend on it. */
+.ckit .follow-btn:hover { background: #ebedf1; }
+.ckit .follow-btn.on { background: #8b5cf6; color: #fff; box-shadow: 0 0 0 3px rgba(139, 92, 246, .18); }
+.ckit .menu-sep { height: 1px; background: var(--line); margin: 5px 8px; }
+.ckit .menu-note { padding: 7px 11px; font-size: 11px; color: var(--muted); line-height: 1.4; }
+.ckit .menu-recent { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ckit .share-menu { min-width: 252px; }
+.ckit .menu button.user-row { display: flex; align-items: center; gap: 9px; }
+.ckit .mention-handle { color: var(--muted); font-size: 12px; }
+.ckit .reactbar { display: flex; gap: 1px; }
+.ckit .reactbar button { font-size: 17px; padding: 4px 5px; border-radius: 8px; line-height: 1; }
+.ckit .reactbar button:hover { background: var(--soft); }
+.ckit .reactbar button.armed { background: rgba(151, 71, 255, .16); box-shadow: 0 0 0 1.5px var(--accent) inset; }
+
+/* ---- version-history / save-as dialogs (position:fixed, but DOM-children of .topbar) ---- */
+.ckit .vh-overlay { position: fixed; inset: 0; background: rgba(20, 23, 38, .25); z-index: 60; display: flex; justify-content: flex-end;
+  font: 13px/1.45 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; color: var(--txt); }
+.ckit .vh-panel { width: 340px; max-width: 90%; height: 100%; background: #fff; box-shadow: -4px 0 24px rgba(20, 23, 38, .15); display: flex; flex-direction: column; }
+.ckit .vh-head { display: flex; align-items: center; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line2); font-size: 15px; }
+.ckit .vh-x { font-size: 16px; color: var(--muted); padding: 4px 8px; border-radius: 8px; } .ckit .vh-x:hover { background: var(--soft); }
+.ckit .vh-empty { padding: 24px 18px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.ckit .vh-list { overflow-y: auto; padding: 8px; }
+.ckit .vh-row { display: flex; align-items: center; gap: 10px; padding: 10px 11px; border-radius: 10px; }
+.ckit .vh-row:hover { background: var(--soft); }
+.ckit .vh-meta { flex: 1; display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.ckit .vh-meta b { color: var(--txt); font-size: 13px; }
+.ckit .vh-tag { align-self: flex-start; font-size: 10px; font-weight: 700; text-transform: uppercase; color: var(--accent); background: #f0eaff; padding: 1px 6px; border-radius: 6px; }
+/* Restore is a SECONDARY action — quiet accent tint, not a solid fill (matches
+   the docs History panel). */
+.ckit .vh-restore { padding: 5px 12px; border-radius: 8px; font-weight: 600; font-size: 12px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+.ckit .vh-restore:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.ckit .vh-restore:disabled { opacity: .5; }
+.ckit .fd-body { display: flex; gap: 8px; padding: 16px; }
+.ckit .fd-name { flex: 1; padding: 9px 12px; border: 1px solid var(--line); border-radius: 9px; font: inherit; outline: none; background: var(--soft); color: var(--txt); }
+.ckit .fd-name:focus { border-color: var(--accent); background: #fff; }
+.ckit .fd-go { padding: 9px 15px; border-radius: 9px; background: var(--accent); color: #fff; font-weight: 600; }
+.ckit .fd-go:hover { background: var(--accent2); }
+
+/* ---- cursors / reactions (overlay container also needs class="ckit") ---- */
+.ckit .ov { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.ckit .cur { position: absolute; transform: translate(-2px, -2px); will-change: transform; }
+.ckit .cur svg { display: block; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .25)); }
+.ckit .cur .lbl { position: absolute; left: 15px; top: 11px; white-space: nowrap; font-size: 11px; font-weight: 600;
+  padding: 2px 7px; border-radius: 999px; color: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .2); }
+.ckit .cur .chat { position: absolute; left: 15px; top: 30px; white-space: pre; max-width: 220px; font-size: 12px;
+  padding: 5px 9px; border-radius: 10px 10px 10px 3px; background: #1f2430; color: #fff; box-shadow: var(--shadow-sm); }
+.ckit .reaction { position: absolute; transform: translate(-50%, -50%); will-change: transform; }
+.ckit .reaction .glyph { display: block; font-size: 26px; line-height: 1; will-change: transform, opacity; animation: ckitFloatUp 1.6s ease-out forwards; }
+@keyframes ckitFloatUp { from { transform: translateY(0) scale(.6); opacity: 0; }
+  20% { opacity: 1; transform: translateY(-8px) scale(1.1); } to { transform: translateY(-92px) scale(1); opacity: 0; } }
+.ckit .stamp-layer { position: absolute; inset: 0; z-index: 11; cursor: crosshair; }
+
+/* ---- comments (overlay container also needs class="ckit") ---- */
+.ckit .comment-layer { position: absolute; inset: 0; z-index: 11; cursor: crosshair; }
+.ckit .comment-pin { position: absolute; z-index: 10; transform: translate(-50%, -100%); width: 30px; height: 30px;
+  border-radius: 999px 999px 999px 3px; background: var(--c, var(--accent)); color: #fff; display: grid; place-items: center;
+  font-size: 12px; font-weight: 700; border: 2px solid #fff; box-shadow: var(--shadow-sm); cursor: pointer; }
+.ckit .comment-pin:hover, .ckit .comment-pin.open { transform: translate(-50%, -100%) scale(1.08); z-index: 15; }
+.ckit .comment-pin.resolved { opacity: .5; }
+.ckit .comment-pin .badge { position: absolute; top: -5px; right: -6px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 999px;
+  background: #1f2430; color: #fff; font-size: 9px; display: grid; place-items: center; border: 1.5px solid #fff; }
+.ckit .comment-toggle { position: absolute; left: 14px; top: 14px; z-index: 12; display: inline-flex; align-items: center; gap: 5px;
+  padding: 6px 10px; background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-sm); font-weight: 600; color: var(--muted); }
+.ckit .comment-toggle:hover { color: var(--txt); }
+.ckit .comment-thread { position: absolute; z-index: 16; width: 270px; background: #fff; border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow); overflow: hidden; display: flex; flex-direction: column; max-height: 380px; color: var(--txt); }
+.ckit .ct-head { display: flex; align-items: center; gap: 3px; padding: 8px 10px; border-bottom: 1px solid var(--line2); }
+.ckit .ct-head .ct-title { font-weight: 700; font-size: 12px; }
+.ckit .ct-head .spacer { flex: 1; }
+.ckit .ct-head button { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 7px; color: var(--muted); }
+.ckit .ct-head button:hover { background: var(--soft); color: var(--txt); }
+.ckit .ct-head button.danger:hover { background: #fef2f2; color: #dc2626; }
+.ckit .ct-msgs { flex: 1; overflow-y: auto; padding: 9px 10px; display: flex; flex-direction: column; gap: 11px; }
+.ckit .ct-empty { color: var(--muted); font-size: 12px; padding: 6px 2px; }
+.ckit .ct-msg { display: flex; gap: 8px; }
+.ckit .ct-av { width: 24px; height: 24px; flex: 0 0 24px; border: 1.5px solid #fff; font-size: 10px; }
+.ckit .ct-body { flex: 1; min-width: 0; }
+.ckit .ct-name { font-weight: 600; font-size: 11px; }
+.ckit .ct-text { font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+.ckit .ct-reacts { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.ckit .ct-react { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); background: #fff; line-height: 1.5; }
+.ckit .ct-react.on { background: #f0eaff; border-color: var(--accent); }
+.ckit .ct-addreacts { display: flex; gap: 3px; margin-top: 3px; opacity: 0; transition: opacity .1s; }
+.ckit .ct-msg:hover .ct-addreacts { opacity: .6; }
+.ckit .ct-addreacts button:hover { opacity: 1; }
+.ckit .ct-compose { display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line2); position: relative; }
+.ckit .mention-pop { position: absolute; bottom: calc(100% + 4px); left: 10px; right: 10px; background: #fff; border: 1px solid var(--line);
+  border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; max-height: 180px; overflow-y: auto; z-index: 2; }
+.ckit .mention-item { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 6px 10px; }
+.ckit .mention-item:hover, .ckit .mention-item.sel { background: var(--soft); }
+.ckit .mention-item .ct-av { width: 22px; height: 22px; flex: 0 0 22px; }
+.ckit .mention-name { font-weight: 600; font-size: 13px; }
+.ckit .ct-compose input { flex: 1; border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; font: inherit; outline: none; background: var(--soft); color: var(--txt); }
+.ckit .ct-compose input:focus { border-color: var(--accent); background: #fff; }
+.ckit .ct-send { padding: 7px 12px; border-radius: 9px; background: var(--accent); color: #fff; font-weight: 600; }
+.ckit .ct-send:hover { background: var(--accent2); }
+
+
+/* @mention tokens inside thread messages */
+.ckit .mention-tok { color: #8b5cf6; font-weight: 600; }
+
+/* ---- toast ----
+   `kit.toast(msg)` — a transient message for apps whose own status line is
+   hidden by the host chrome (a failed print/export/download otherwise reads as
+   "the button does nothing"). Mounted on <body>, so it is deliberately NOT
+   scoped under `.ckit`: it must look the same in every app, light or dark. */
+.ck-toast { position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 8px); z-index: 2147483000;
+  max-width: min(520px, calc(100vw - 32px)); padding: 9px 15px; border-radius: 10px;
+  background: #1f2430; color: #fff; box-shadow: 0 8px 28px rgba(20, 23, 38, .28);
+  font: 13px/1.45 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  text-align: center; pointer-events: none; opacity: 0; transition: opacity .16s ease, transform .16s ease; }
+.ck-toast[data-tone="error"] { background: #b91c1c; }
+.ck-toast.ck-toast-on { opacity: 1; transform: translate(-50%, 0); }
+@media (prefers-reduced-motion: reduce) { .ck-toast { transition: opacity .16s ease; transform: translate(-50%, 0); } }

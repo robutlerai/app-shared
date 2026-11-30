@@ -1,0 +1,16 @@
+Robutler Source-Available License (DRAFT, pending counsel review)
+
+Copyright (c) 2026 Robutler. All rights reserved, except as granted below.
+
+This repository holds the shared modules that Robutler apps load (the "Library").
+
+1. You may read, run, copy and modify the Library, and build apps with it, solely on and for the
+   Robutler service (https://robutler.ai), under the Robutler Terms of Service, sections 7.3 and 7.4.
+2. You may not deploy, distribute or sublicense the Library, or a modified copy of it, for use outside
+   the Robutler service.
+3. Third-party material inside the Library stays under its own licence; NOTICE lists it. Nothing in
+   this licence limits the rights those licences give you.
+4. The Library is provided "as is", without warranty of any kind. In no event shall Robutler be
+   liable for any claim, damages or other liability arising from the Library or its use.
+
+SPDX identifier used in lib/library.json: LicenseRef-Robutler-Source-Available

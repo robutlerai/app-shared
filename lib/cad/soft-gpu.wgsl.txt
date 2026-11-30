@@ -1,0 +1,1173 @@
+// soft-gpu.wgsl: reda-soft's WebGPU kernels (lane SOFT-GPU, 2026-11-08). The same small-step XPBD as the CPU module
+// (src/solver.rs), in f32, one colour of the CPU's colouring per dispatch (interface item 2), so a dispatch's constraints
+// touch disjoint particles and segments and the arithmetic is the coloured CPU order's up to rounding. Self-collision is the
+// exception: a hashed grid and a Jacobi pass (each particle sums its pushes, then all apply), not the CPU's sequential sweep.
+// This module PROPOSES. `reda_soft_check` (CPU, f64) certifies.
+//
+// GARMENTS (lane FA-SIM, 2026-11-09): the per-triangle yarn strains (`tri_strain`, kind 5, the CPU's one energy constraint per
+// triangle), the Rayleigh stiffness damping of XPBD eq. 26 (params b.z in plane, b.w bending; the move since the substep start
+// is D), signed distance grid colliders (kind 5: the CPU module's own grid, sampled trilinearly as SdfGrid::sample), contact on
+// triangle centroids and edge midpoints (`faces`), the velocity-level Rayleigh pass (`vdamp`, one colour per dispatch, after the
+// velocities are formed, as Cpu::rayleigh), and cloth against cloth by faces (`cloth_self`: point-triangle with a
+// thickness, the side from the substep start, one-ring and skip list excluded). The last two are JACOBI passes: each push is
+// added to a per-particle accumulator in FIXED POINT with integer atomics (2^-28 m units, so the sum does not depend on the
+// order threads arrive in: the same bits every run), then each particle moves by the mean of its pushes. The CPU applies them
+// one after another; the difference is stated in the record and bounded by the parity gate, never hidden.
+//
+// F32 AND SMALL STEPS. A particle's position is X (the start of the substep, about the scene's centre) plus D (its move in this
+// substep). Every constraint reads differences, (X_i - X_j) + (D_i - D_j), and writes D; the substep ends with v = D / h and
+// the move added to the position held in FIXED POINT (two 32-bit integers, 2^-40 m a unit: PH the high word, PL the low), from
+// which X is re-read. Why: on the 34 m tether (100 substeps a frame) one substep's gravity moves a particle 3e-9 m, under a 15 m
+// coordinate's f32 spacing (1e-6 m); with the CPU's form (x += h v, then v = (x - x_prev) / h) the move rounds away, v comes
+// back 0, and the cable never falls (measured 2026-11-08: 5 m apart from the CPU module after 1440 frames). A Kahan-compensated
+// f32 sum fixed it on SwiftShader (0.14 mm) but not on Apple's GPU: there the run with the compensation and the run without it
+// gave the same bits (3.5 mm off), so Metal's fast math folds (t - x) - y to zero. Integer adds cannot be reassociated; the
+// float steps that split D into the integers are exact (a power-of-two scale, floor, a subtraction of nearby values).
+//
+// CLOTH-CONTACT (2026-11-09): the pinch pass (`pinch`: a particle within the thickness of two colliders whose gap is under
+// twice the thickness slides along n_a + n_b, as Cpu::pinch; the slide moves the fixed-point position itself, so it is no
+// velocity), per-vertex growth (`growth`: the grid cell's nearest vertex, GRIDN, and that vertex's keyed growth, GV, as
+// collide.rs growth), and edge-edge proximity (`esolve`: Ericson 5.1.9 closest points, side from the substep start, the
+// four particles' pushes to the accumulator; the edge hash reuses the triangle hash buffers after the triangle pass), and the
+// UNTANGLER (Cpu::untangle, intersection contour minimisation): `udetect` finds the edge-triangle crossings against a rebuilt
+// triangle hash and records each as a hit (P, n, du, dw, edge, triangle) and files it under its one or two triangle-pair keys
+// in a bucket table; `uapply` reads each hit's contour neighbours out of the buckets (a generic pair holds exactly two hits),
+// forms the contour gradient and pushes the edge against the crossed triangle by the step, into the accumulator;
+// `accapply_pos` moves the fixed-point positions by the mean (no velocity, as the CPU moves xprev too). The hits also flag
+// their particles and triangles, which the next substep's `tsolve` and `esolve` leave alone (the CPU skips the exact
+// triangle pairs; here a flagged particle against a flagged triangle, a wider skip, stated). Hits past the capacity are
+// dropped for that substep (counted nowhere: the next substep finds them again).
+
+struct Params {
+  u: vec4f,       // untangle: step, near_rest^2, hit capacity (bits of a u32), bucket table size (bits of a u32)
+  g: vec4f,       // gravity xyz, h
+  a: vec4f,       // h^2, damping factor (1 - damping h, floored at 0), contact thickness, unused
+  b: vec4f,       // self radius, self cell, stiffness damping (s), bend damping (s)
+  n: vec4u,       // particles, pins, colliders, hash table size (a power of two)
+  c: vec4f,       // cloth_self thickness, triangle cell, unused, unused
+  m: vec4u,       // triangles, contact samples, triangle hash size (a power of two), unused
+};
+struct Range { start: u32, count: u32, iter: u32, pad: u32 };
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read_write> X: array<vec4f>;      // xyz, inverse mass
+@group(0) @binding(2) var<storage, read_write> D: array<vec4f>;      // this substep's move
+@group(0) @binding(3) var<storage, read_write> V: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> Q: array<vec4f>;      // rod frames (w, x, y, z)
+@group(0) @binding(5) var<storage, read> WQ: array<f32>;             // rod frames' inverse inertia
+@group(0) @binding(6) var<storage, read> CI: array<vec4u>;           // 2 per constraint: (kind, i, j, k), (l, s, 0, 0)
+@group(0) @binding(7) var<storage, read> CF: array<vec4f>;           // 2 per constraint: (rest, compliance, compression, 0), (darboux | 3 compliances)
+@group(0) @binding(8) var<storage, read_write> LAM: array<vec4f>;    // multipliers
+@group(0) @binding(9) var<storage, read_write> T: array<u32>;        // [0] substep counter
+@group(0) @binding(10) var<storage, read> PIN: array<vec4f>;         // per pin (i, first key, keys, 0), then keys (t, x, y, z)
+@group(0) @binding(11) var<storage, read> COL: array<vec4f>;         // 4 per collider, then motion keys (2 each)
+@group(0) @binding(12) var<storage, read_write> HC: array<atomic<u32>>; // hash counts, then cursors
+@group(0) @binding(13) var<storage, read_write> HS: array<u32>;      // hash bucket starts (T + 1)
+@group(0) @binding(14) var<storage, read_write> HI: array<u32>;      // particles sorted by bucket
+@group(0) @binding(15) var<storage, read_write> DX: array<vec4f>;    // Jacobi pushes
+@group(0) @binding(16) var<storage, read_write> PL: array<vec4u>;    // fixed-point position, low words (2^-40 m units)
+@group(0) @binding(17) var<storage, read_write> PH: array<vec4i>;    // fixed-point position, high words (2^-8 m units)
+@group(0) @binding(18) var<storage, read> GRID: array<f32>;          // signed distance grids, concatenated
+@group(0) @binding(19) var<storage, read_write> ACC: array<atomic<i32>>; // Jacobi pushes, fixed point, 4 per particle (xyz, count)
+@group(0) @binding(20) var<storage, read> SAMP: array<vec4u>;        // contact samples: a, b, c (0xffffffff for an edge)
+@group(0) @binding(21) var<storage, read> TRI: array<vec4u>;         // cloth triangles
+@group(0) @binding(22) var<storage, read_write> THC: array<atomic<u32>>; // triangle hash counts, then cursors
+@group(0) @binding(23) var<storage, read_write> THS: array<u32>;     // triangle hash bucket starts
+@group(0) @binding(24) var<storage, read_write> THI: array<u32>;     // triangles sorted by bucket
+@group(0) @binding(25) var<storage, read> RING: array<u32>;          // one-ring CSR: n + 1 starts, the lists, then n skip flags
+@group(0) @binding(26) var<storage, read> GV: array<u32>;            // per-vertex growth or skin displacement: 4 u32 per collider (first, keys, nv, components 1 | 3), then key times and values (f32 bits)
+@group(0) @binding(27) var<storage, read> GRIDN: array<u32>;         // the grids' nearest vertex per cell (GRID's offsets)
+@group(0) @binding(28) var<storage, read> EDGE: array<vec4u>;        // cloth edges: a, b, triangle, triangle (0xffffffff none)
+@group(0) @binding(29) var<storage, read_write> HIT: array<vec4f>;   // untangle hits, 3 per hit: (P, du), (n, dw), (edge, tri, keyA, keyB as bits)
+@group(0) @binding(30) var<storage, read_write> UC: array<atomic<u32>>; // [0] hit count; [4 + 4b] bucket b: count, hit, hit, key; then n + nt flags
+@group(0) @binding(31) var<storage, read> X0: array<vec4f>;          // the scene's start positions (about the centre): the untangler's rest
+@group(1) @binding(0) var<uniform> R: Range;
+const FX: f32 = 268435456.0; // 2^28 fixed-point units per metre in ACC
+
+// The fixed-point position as f32 (for readers; its rounding is the f32 spacing, never accumulated).
+fn fixed_pos(i: u32) -> vec3f { return vec3f(PH[i].xyz) * (1.0 / 256.0) + vec3f(PL[i].xyz) * (1.0 / 1099511627776.0); }
+fn rel(i: u32, j: u32) -> vec3f { return (X[i].xyz - X[j].xyz) + (D[i].xyz - D[j].xyz); }
+fn mv(i: u32, d: vec3f) { D[i] = vec4f(D[i].xyz + d, 0.0); }
+
+fn tnow() -> f32 { return f32(T[0]) * P.g.w; }
+
+@compute @workgroup_size(64)
+fn predict(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  let p = X[i];
+  if (p.w > 0.0) {
+    let h = P.g.w;
+    let v = V[i].xyz + h * P.g.xyz;
+    V[i] = vec4f(v, 0.0);
+    D[i] = vec4f(h * v, 0.0);
+  } else {
+    D[i] = vec4f(0.0);
+  }
+}
+
+@compute @workgroup_size(64)
+fn pins(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x;
+  if (k >= P.n.y) { return; }
+  let hd = PIN[k];
+  let i = u32(hd.x);
+  let first = u32(hd.y);
+  let len = u32(hd.z);
+  let t = tnow() + P.g.w;
+  var p = PIN[first].yzw;
+  if (t > PIN[first].x) {
+    p = PIN[first + len - 1u].yzw;
+    for (var m = 1u; m < len; m++) {
+      let a = PIN[first + m - 1u];
+      let b = PIN[first + m];
+      if (t <= b.x) {
+        let f = (t - a.x) / (b.x - a.x);
+        p = a.yzw + f * (b.yzw - a.yzw);
+        break;
+      }
+    }
+  }
+  D[i] = vec4f(p - fixed_pos(i), 0.0);
+}
+
+fn qmul(a: vec4f, b: vec4f) -> vec4f {
+  return vec4f(
+    a.x * b.x - a.y * b.y - a.z * b.z - a.w * b.w,
+    a.x * b.y + a.y * b.x + a.z * b.w - a.w * b.z,
+    a.x * b.z - a.y * b.w + a.z * b.x + a.w * b.y,
+    a.x * b.w + a.y * b.z - a.z * b.y + a.w * b.x);
+}
+fn qconj(a: vec4f) -> vec4f { return vec4f(a.x, -a.y, -a.z, -a.w); }
+fn qnorm(a: vec4f) -> vec4f { let l = length(a); if (l == 0.0) { return vec4f(1.0, 0.0, 0.0, 0.0); } return a / l; }
+fn qrot(q: vec4f, v: vec3f) -> vec3f { return qmul(qmul(q, vec4f(0.0, v)), qconj(q)).yzw; }
+fn d3(q: vec4f) -> vec3f {
+  let w = q.x; let x = q.y; let y = q.z; let z = q.w;
+  return vec3f(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z);
+}
+fn wrapa(a: f32) -> f32 {
+  var b = a;
+  let pi = 3.14159265358979;
+  if (b > pi) { b -= 2.0 * pi; }
+  if (b < -pi) { b += 2.0 * pi; }
+  return b;
+}
+
+@compute @workgroup_size(64)
+fn solve(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= R.count) { return; }
+  let c = R.start + id.x;
+  let ia = CI[3u * c];
+  let ib = CI[3u * c + 1u];
+  let fa = CF[3u * c];
+  let fb = CF[3u * c + 1u];
+  let fc = CF[3u * c + 2u];
+  let h2 = P.a.x;
+  // The multipliers start each substep at zero (iteration 0), as the CPU's do, written first so an early return leaves zero.
+  if (R.iter == 0u) { LAM[c] = vec4f(0.0); }
+  var lam = LAM[c];
+  let kind = ia.x;
+  if (kind == 0u) {
+    // distance
+    let i = ia.y; let j = ia.z;
+    let wi = X[i].w; let wj = X[j].w;
+    let ws = wi + wj;
+    if (ws == 0.0) { return; }
+    let d = rel(i, j);
+    let l = length(d);
+    if (l == 0.0) { return; }
+    if (l < fa.x && fa.z == 0.0) { LAM[c] = vec4f(0.0); return; }
+    var comp = fa.y;
+    if (l < fa.x) { comp = fa.y * fa.z; }
+    let n = d / l;
+    let at = comp / h2;
+    let dl = (-(l - fa.x) - at * lam.x) / (ws + at);
+    lam.x += dl;
+    mv(i, wi * dl * n);
+    mv(j, -wj * dl * n);
+  } else if (kind == 1u) {
+    // dihedral bend: wings k (ia.w), l (ib.x), hinge i (ia.y), j (ia.z); Bridson et al. 2003, as dihedral() in solver.rs
+    let id0 = ia.w; let id1 = ib.x; let id2 = ia.y; let id3 = ia.z;
+    let w1 = X[id0].w; let w2 = X[id1].w; let w3 = X[id2].w; let w4 = X[id3].w;
+    if (w1 + w2 + w3 + w4 == 0.0) { return; }
+    // Everything about the hinge's first end p3: p1 - p3, p2 - p3, p4 - p3 as differences.
+    let a1 = rel(id0, id2); let a2 = rel(id1, id2); let e = rel(id3, id2);
+    let el = length(e);
+    let n1 = cross(a1, a1 - e);
+    let n2 = cross(a2 - e, a2);
+    let l1 = dot(n1, n1); let l2 = dot(n2, n2);
+    if (el < 1e-30 || l1 < 1e-30 || l2 < 1e-30) { return; }
+    let A = n1 / l1; let B = n2 / l2;
+    let u1 = -(A * el);
+    let u2 = -(B * el);
+    let u3 = -(A * (dot(a1 - e, e) / el) + B * (dot(a2 - e, e) / el));
+    let u4 = -(A * (-dot(a1, e) / el) - B * (dot(a2, e) / el));
+    let m1 = n1 / sqrt(l1); let m2 = n2 / sqrt(l2);
+    let th = atan2(dot(cross(m1, m2), e / el), dot(m1, m2));
+    let cv = wrapa(th - fa.x);
+    let den = w1 * dot(u1, u1) + w2 * dot(u2, u2) + w3 * dot(u3, u3) + w4 * dot(u4, u4);
+    let at = fa.y / h2;
+    if (den + at == 0.0) { return; }
+    let dl = (-cv - at * lam.x) / (den + at);
+    lam.x += dl;
+    mv(id0, w1 * dl * u1);
+    mv(id1, w2 * dl * u2);
+    mv(id2, w3 * dl * u3);
+    mv(id3, w4 * dl * u4);
+  } else if (kind == 2u) {
+    // shear angle: cos of the angle at i between j - i and k - i, rest 0 (shear_cos in solver.rs)
+    let w0 = X[ia.y].w; let w1 = X[ia.z].w; let w2 = X[ia.w].w;
+    let u = rel(ia.z, ia.y); let v = rel(ia.w, ia.y);
+    let lu = length(u); let lv = length(v);
+    if (lu < 1e-30 || lv < 1e-30) { return; }
+    let uh = u / lu; let vh = v / lv;
+    let cs = dot(uh, vh);
+    let g1 = (vh - uh * cs) / lu;
+    let g2 = (uh - vh * cs) / lv;
+    let g0 = -(g1 + g2);
+    let den = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2);
+    let at = fa.y / h2;
+    if (den + at == 0.0) { return; }
+    let dl = (-cs - at * lam.x) / (den + at);
+    lam.x += dl;
+    mv(ia.y, w0 * dl * g0);
+    mv(ia.z, w1 * dl * g1);
+    mv(ia.w, w2 * dl * g2);
+  } else if (kind == 3u) {
+    // rod stretch-shear (Kugelstadt and Schoemer 2016), axial and transverse denominators split as in solver.rs
+    let i = ia.y; let j = ia.z; let sg = ia.w;
+    let q = Q[sg];
+    let wq = WQ[sg];
+    let wi = X[i].w; let wj = X[j].w;
+    let l = fa.x;
+    let at = fa.y / h2;
+    let dp = (wi + wj) / (l * l);
+    let den_ax = dp + at;
+    let den_tr = dp + 4.0 * wq + at;
+    if (den_ax == 0.0) { return; }
+    let t = d3(q);
+    let cv = rel(j, i) / l - t;
+    let r = cv + lam.xyz * at;
+    let ra = t * dot(r, t);
+    let rt = r - ra;
+    let dl = ra * (-1.0 / den_ax) + rt * (-1.0 / den_tr);
+    lam = vec4f(lam.xyz + dl, 0.0);
+    mv(i, -(wi / l) * dl);
+    mv(j, (wj / l) * dl);
+    if (wq > 0.0) {
+      let dt = dl - t * dot(dl, t);
+      let qe3bar = qmul(q, vec4f(0.0, 0.0, 0.0, -1.0));
+      let corr = qmul(vec4f(0.0, -dt), qe3bar);
+      Q[sg] = qnorm(q + 2.0 * wq * corr);
+    }
+  } else if (kind == 5u) {
+    // tri strain: one energy constraint per triangle, C = sqrt(2 Psi), compliance 1 (Macklin and Mueller 2021), as solver.rs.
+    // fa = (cw0, cw1, cf0, cf1), fb = (compliance warp, weft, shear, jam), fc = (compression warp, weft, 0, 0).
+    let i = ia.y; let j = ia.z; let k = ia.w;
+    let wv = vec3f(X[i].w, X[j].w, X[k].w);
+    if (wv.x + wv.y + wv.z == 0.0) { return; }
+    let e1 = rel(j, i); let e2 = rel(k, i);
+    let a = e1 * fa.x + e2 * fa.y;
+    let b = e1 * fa.z + e2 * fa.w;
+    let la = length(a); let lb = length(b);
+    if (la == 0.0 || lb == 0.0) { return; }
+    let ah = a / la; let bh = b / lb;
+    let ca = vec3f(-(fa.x + fa.y), fa.x, fa.y);
+    let cb = vec3f(-(fa.z + fa.w), fa.z, fa.w);
+    var cvs = vec3f(la - 1.0, lb - 1.0, dot(a, b));
+    var e2s = 0.0;
+    var g0 = vec3f(0.0); var g1 = vec3f(0.0); var g2 = vec3f(0.0);
+    for (var m = 0u; m < 3u; m++) {
+      var cv = cvs[m];
+      var comp = fb[m];
+      if (m < 2u && cv < 0.0) {
+        if (fb.w > 0.0 && cv < -fb.w) { cv += fb.w; }
+        else if (fc[m] == 0.0) { continue; }
+        else { comp *= fc[m]; }
+      }
+      if (comp <= 0.0) { continue; }
+      e2s += cv * cv / comp;
+      let s = cv / comp;
+      if (m == 0u) { g0 += s * ca.x * ah; g1 += s * ca.y * ah; g2 += s * ca.z * ah; }
+      else if (m == 1u) { g0 += s * cb.x * bh; g1 += s * cb.y * bh; g2 += s * cb.z * bh; }
+      else { g0 += s * (b * ca.x + a * cb.x); g1 += s * (b * ca.y + a * cb.y); g2 += s * (b * ca.z + a * cb.z); }
+    }
+    let cval = sqrt(e2s);
+    if (cval < 1e-30) { return; }
+    g0 /= cval; g1 /= cval; g2 /= cval;
+    let den = wv.x * dot(g0, g0) + wv.y * dot(g1, g1) + wv.z * dot(g2, g2);
+    let at = 1.0 / h2;
+    let dl = (-cval - at * lam.x) / (den + at);
+    lam.x += dl;
+    mv(i, wv.x * dl * g0);
+    mv(j, wv.y * dl * g1);
+    mv(k, wv.z * dl * g2);
+  } else {
+    // rod bend-twist against the rest Darboux vector (fb.xyz), compliances fa.xyz
+    let a = ia.y; let b = ia.z;
+    let qa = Q[a]; let qb = Q[b];
+    let wa = WQ[a]; let wb = WQ[b];
+    if (wa + wb == 0.0) { return; }
+    let om = qmul(qconj(qa), qb);
+    let rv = fb.xyz;
+    let rw = sqrt(max(1.0 - dot(rv, rv), 0.0));
+    let mi = om - vec4f(rw, rv);
+    let pl = om + vec4f(rw, rv);
+    var cv = mi.yzw;
+    if (dot(mi, mi) > dot(pl, pl)) { cv = pl.yzw; }
+    let at = fa.xyz / h2;
+    let dl = (-cv - at * lam.xyz) / (vec3f(wa + wb) + at);
+    lam = vec4f(lam.xyz + dl, 0.0);
+    let omq = vec4f(0.0, -dl);
+    if (wa > 0.0) { Q[a] = qnorm(qa + wa * qmul(qb, omq)); }
+    if (wb > 0.0) { Q[b] = qnorm(qb - wb * qmul(qa, omq)); }
+  }
+  LAM[c] = lam;
+}
+
+// Colliders: COL[4c] = (kind, mu_s, mu_d, motion keys), [4c+1] = (a | c | n, r | d), [4c+2] = (b | h, first motion key),
+// [4c+3] = box frame (w, x, y, z). Kinds: 0 plane, 1 sphere, 2 box, 3 capsule, 4 cylinder. Motion key m: COL[f + 2m] =
+// (t, tx, ty, tz), COL[f + 2m + 1] = (qw, qx, qy, qz).
+struct Pose { p: vec3f, q: vec4f };
+fn pose_at(c: u32, t: f32) -> Pose {
+  let nk = u32(COL[4u * c].w);
+  let f = u32(COL[4u * c + 2u].w);
+  if (nk == 0u) { return Pose(vec3f(0.0), vec4f(1.0, 0.0, 0.0, 0.0)); }
+  if (t <= COL[f].x) { return Pose(COL[f].yzw, COL[f + 1u]); }
+  for (var m = 1u; m < nk; m++) {
+    let a = COL[f + 2u * (m - 1u)];
+    let b = COL[f + 2u * m];
+    if (t <= b.x) {
+      let s = (t - a.x) / (b.x - a.x);
+      let qa = COL[f + 2u * (m - 1u) + 1u];
+      var qb = COL[f + 2u * m + 1u];
+      if (dot(qa, qb) < 0.0) { qb = -qb; }
+      return Pose(a.yzw + (b.yzw - a.yzw) * s, qnorm(qa + s * (qb - qa)));
+    }
+  }
+  let l = f + 2u * (nk - 1u);
+  return Pose(COL[l].yzw, COL[l + 1u]);
+}
+fn perp(a: vec3f) -> vec3f {
+  var t = vec3f(0.0, 1.0, 0.0);
+  if (abs(a.x) < 0.9) { t = vec3f(1.0, 0.0, 0.0); }
+  return normalize(cross(a, t));
+}
+// Signed distance and outward normal (xyz) in the collider's frame; as sdf() in collide.rs.
+fn sdf(c: u32, p: vec3f) -> vec4f {
+  let k = u32(COL[4u * c].x);
+  let A = COL[4u * c + 1u];
+  let B = COL[4u * c + 2u];
+  if (k == 0u) { return vec4f(dot(A.xyz, p) - A.w, A.xyz); }
+  if (k == 1u) {
+    let d = p - A.xyz; let l = length(d);
+    if (l == 0.0) { return vec4f(-A.w, 0.0, 0.0, 1.0); }
+    return vec4f(l - A.w, d / l);
+  }
+  if (k == 2u) {
+    let q = COL[4u * c + 3u];
+    let lp = qrot(qconj(q), p - A.xyz);
+    let qv = abs(lp) - B.xyz;
+    let sg = select(vec3f(1.0), vec3f(-1.0), lp < vec3f(0.0));
+    if (qv.x > 0.0 || qv.y > 0.0 || qv.z > 0.0) {
+      let o = max(qv, vec3f(0.0)); let l = length(o);
+      return vec4f(l, qrot(q, o * sg / l));
+    }
+    var ax = 0u;
+    if (qv.y > qv[ax]) { ax = 1u; }
+    if (qv.z > qv[ax]) { ax = 2u; }
+    var nl = vec3f(0.0); nl[ax] = sg[ax];
+    return vec4f(qv[ax], qrot(q, nl));
+  }
+  if (k == 5u) { return grid_sample(c, p); }
+  if (k == 3u) {
+    let ab = B.xyz - A.xyz; let l2 = dot(ab, ab);
+    var t = 0.0;
+    if (l2 != 0.0) { t = clamp(dot(p - A.xyz, ab) / l2, 0.0, 1.0); }
+    let d = p - (A.xyz + ab * t); let l = length(d);
+    if (l == 0.0) { return vec4f(-A.w, perp(ab)); }
+    return vec4f(l - A.w, d / l);
+  }
+  // cylinder
+  let ab = B.xyz - A.xyz; let len = length(ab); let u = ab / len;
+  let ap = p - A.xyz; let ax = dot(ap, u);
+  let radial = ap - u * ax; let rl = length(radial);
+  var ru = perp(u);
+  if (rl != 0.0) { ru = radial / rl; }
+  let dr = rl - A.w;
+  let half = 0.5 * len;
+  let dz = abs(ax - half) - half;
+  var zs = 1.0;
+  if (ax < half) { zs = -1.0; }
+  let un = u * zs;
+  if (dr > 0.0 && dz > 0.0) { let l = sqrt(dr * dr + dz * dz); return vec4f(l, ru * (dr / l) + un * (dz / l)); }
+  if (dr >= dz) { return vec4f(dr, ru); }
+  return vec4f(dz, un);
+}
+
+// A signed distance grid (kind 5): COL[4c+1] = (lo, h), COL[4c+2] = (dims as f32, first motion key), COL[4c+3].x = the
+// grid's first value in GRID (bits of a u32). Values at cell centres lo + (i + 0.5) h, x slowest; trilinear, the gradient of the
+// interpolant the normal; w = 9 (no contact) outside the centre box or where the gradient vanishes, as SdfGrid::sample's None.
+// A growing grid's growth at time t (keys from COL[4c+3].z, count .w; linear, held past the ends), as grow_at in collide.rs.
+fn grow_at(c: u32, t: f32) -> f32 {
+  if (u32(COL[4u * c].x) != 5u) { return 0.0; }
+  let hd = COL[4u * c + 3u];
+  let nk = u32(hd.w);
+  if (nk == 0u) { return 0.0; }
+  let f = u32(hd.z);
+  if (t <= COL[f].x) { return COL[f].y; }
+  for (var m = 1u; m < nk; m++) {
+    let a = COL[f + m - 1u]; let b = COL[f + m];
+    if (t <= b.x) { return a.y + (b.y - a.y) * (t - a.x) / (b.x - a.x); }
+  }
+  return COL[f + nk - 1u].y;
+}
+// A collider's growth at local point lp and time t (collide.rs growth): the scalar keys plus the nearest vertex's own keyed growth.
+// The grid cell's nearest vertex of collider c at local point lp (0xffffffff beyond the band or outside the box), as SdfGrid::nearest_vertex.
+fn nearest_vertex(c: u32, lp: vec3f) -> u32 {
+  let A = COL[4u * c + 1u]; let B = COL[4u * c + 2u];
+  let off = bitcast<u32>(COL[4u * c + 3u].x);
+  let dims = vec3u(B.xyz);
+  let u = (lp - A.xyz) / A.w;
+  if (any(u < vec3f(0.0)) || any(u >= vec3f(dims))) { return 0xffffffffu; }
+  let ci = vec3u(floor(u));
+  return GRIDN[off + (ci.x * dims.y + ci.y) * dims.z + ci.z];
+}
+fn gv_disp(base: u32, nv: u32, v: u32, k: u32) -> vec3f {
+  let o = base + (k * nv + v) * 3u;
+  return vec3f(bitcast<f32>(GV[o]), bitcast<f32>(GV[o + 1u]), bitcast<f32>(GV[o + 2u]));
+}
+// A displacement-mapped collider's query point (collide.rs query_point): lp pulled back by the nearest vertex's keyed displacement.
+fn query_point(c: u32, lp: vec3f, t: f32) -> vec3f {
+  if (u32(COL[4u * c].x) != 5u) { return lp; }
+  let first = GV[4u * c]; let nk = GV[4u * c + 1u]; let nv = GV[4u * c + 2u]; let cm = GV[4u * c + 3u];
+  if (nk == 0u || cm != 3u) { return lp; }
+  let v = nearest_vertex(c, lp);
+  if (v == 0xffffffffu || v >= nv) { return lp; }
+  let base = first + nk;
+  if (t <= bitcast<f32>(GV[first])) { return lp - gv_disp(base, nv, v, 0u); }
+  for (var m = 1u; m < nk; m++) {
+    let ta = bitcast<f32>(GV[first + m - 1u]); let tb = bitcast<f32>(GV[first + m]);
+    if (t <= tb) { let a = gv_disp(base, nv, v, m - 1u); let b = gv_disp(base, nv, v, m); return lp - (a + (b - a) * ((t - ta) / (tb - ta))); }
+  }
+  return lp - gv_disp(base, nv, v, nk - 1u);
+}
+fn growth(c: u32, lp: vec3f, t: f32) -> f32 {
+  let g = grow_at(c, t);
+  if (u32(COL[4u * c].x) != 5u) { return g; }
+  let first = GV[4u * c]; let nk = GV[4u * c + 1u]; let nv = GV[4u * c + 2u]; let cm = GV[4u * c + 3u];
+  if (nk == 0u || cm != 1u) { return g; }
+  let A = COL[4u * c + 1u]; let B = COL[4u * c + 2u];
+  let off = bitcast<u32>(COL[4u * c + 3u].x);
+  let dims = vec3u(B.xyz);
+  let u = (lp - A.xyz) / A.w;
+  if (any(u < vec3f(0.0)) || any(u >= vec3f(dims))) { return g; }
+  let ci = vec3u(floor(u));
+  let v = GRIDN[off + (ci.x * dims.y + ci.y) * dims.z + ci.z];
+  if (v == 0xffffffffu || v >= nv) { return g; }
+  if (t <= bitcast<f32>(GV[first])) { return g + bitcast<f32>(GV[first + nk + v]); }
+  for (var m = 1u; m < nk; m++) {
+    let ta = bitcast<f32>(GV[first + m - 1u]); let tb = bitcast<f32>(GV[first + m]);
+    if (t <= tb) {
+      let ra = bitcast<f32>(GV[first + nk + (m - 1u) * nv + v]); let rb = bitcast<f32>(GV[first + nk + m * nv + v]);
+      return g + ra + (rb - ra) * (t - ta) / (tb - ta);
+    }
+  }
+  return g + bitcast<f32>(GV[first + nk + (nk - 1u) * nv + v]);
+}
+fn grid_sample(c: u32, p: vec3f) -> vec4f {
+  let A = COL[4u * c + 1u];
+  let B = COL[4u * c + 2u];
+  let off = bitcast<u32>(COL[4u * c + 3u].x);
+  let dims = vec3u(B.xyz);
+  let u = (p - A.xyz) / A.w - vec3f(0.5);
+  let top = vec3f(dims - vec3u(1u));
+  if (any(u < vec3f(0.0)) || any(u > top)) { return vec4f(1e9, 0.0, 0.0, 1.0); }
+  var ci = vec3u(floor(u));
+  ci = min(ci, dims - vec3u(2u));
+  let f = u - vec3f(ci);
+  var phi = 0.0;
+  var g = vec3f(0.0);
+  for (var ii = 0u; ii < 2u; ii++) {
+    let wx = select(f.x, 1.0 - f.x, ii == 0u); let sx = select(1.0, -1.0, ii == 0u);
+    for (var jj = 0u; jj < 2u; jj++) {
+      let wy = select(f.y, 1.0 - f.y, jj == 0u); let sy = select(1.0, -1.0, jj == 0u);
+      for (var kk = 0u; kk < 2u; kk++) {
+        let wz = select(f.z, 1.0 - f.z, kk == 0u); let sz = select(1.0, -1.0, kk == 0u);
+        let v = GRID[off + ((ci.x + ii) * dims.y + ci.y + jj) * dims.z + ci.z + kk];
+        phi += wx * wy * wz * v;
+        g += vec3f(sx * wy * wz, wx * sy * wz, wx * wy * sz) * v;
+      }
+    }
+  }
+  let gl = length(g);
+  if (gl == 0.0) { return vec4f(1e9, 0.0, 0.0, 1.0); }
+  return vec4f(phi, g / gl);
+}
+
+@compute @workgroup_size(64)
+fn collide(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  if (X[i].w == 0.0) { return; }
+  var dd = D[i].xyz;
+  let th = P.a.z;
+  let t0 = tnow();
+  let t1 = t0 + P.g.w;
+  let x0 = X[i].xyz;
+  // one collider per dispatch (R.start), then its contact samples, as the CPU module orders them (FA-SIM: parity)
+  for (var c = R.start; c < R.start + R.count; c++) {
+    let hd = COL[4u * c];
+    let moving = hd.w > 0.0;
+    let pose1 = pose_at(c, t1);
+    let pose0 = pose_at(c, t0);
+    let p = x0 + dd;
+    var lp = p;
+    if (moving) { lp = qrot(qconj(pose1.q), p - pose1.p); }
+    lp = query_point(c, lp, t1);
+    var s = sdf(c, lp);
+    s.x -= growth(c, lp, t1);
+    if (s.x >= th) { continue; }
+    var nrm = s.yzw;
+    if (moving) { nrm = qrot(pose1.q, nrm); }
+    let pen = th - s.x;
+    var qd = dd + pen * nrm;    // the move after the push-out
+    var surf = vec3f(0.0);
+    if (moving) {
+      let q = x0 + qd;
+      let loc = qrot(qconj(pose1.q), q - pose1.p);
+      surf = q - (qrot(pose0.q, loc) + pose0.p);
+    }
+    let dx = qd - surf;
+    let tang = dx - nrm * dot(dx, nrm);
+    let lt = length(tang);
+    if (lt > 0.0) {
+      if (lt < hd.y * pen) { qd = qd - tang; }
+      else { qd = qd - min(hd.z * pen / lt, 1.0) * tang; }
+    }
+    dd = qd;
+  }
+  D[i] = vec4f(dd, 0.0);
+}
+
+// Self-collision: a hashed grid (Teschner et al. 2003's hash of the integer cell), counted, scanned, filled, then a Jacobi pass.
+fn cell(p: vec3f) -> vec3i { return vec3i(floor(p / P.b.y)); }
+fn hkey(c: vec3i) -> u32 {
+  let u = bitcast<vec3u>(c);
+  return ((u.x * 73856093u) ^ (u.y * 19349663u) ^ (u.z * 83492791u)) & (P.n.w - 1u);
+}
+@compute @workgroup_size(64)
+fn hclear(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x < P.n.w) { atomicStore(&HC[id.x], 0u); }
+}
+@compute @workgroup_size(64)
+fn hcount(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= P.n.x) { return; }
+  atomicAdd(&HC[hkey(cell(X[id.x].xyz + D[id.x].xyz))], 1u);
+}
+var<workgroup> part: array<u32, 256>;
+@compute @workgroup_size(256)
+fn hscan(@builtin(local_invocation_id) lid: vec3u) {
+  let tsz = P.n.w;
+  let per = (tsz + 255u) / 256u;
+  let lo = min(lid.x * per, tsz);
+  let hi = min(lo + per, tsz);
+  var s = 0u;
+  for (var k = lo; k < hi; k++) { s += atomicLoad(&HC[k]); }
+  part[lid.x] = s;
+  workgroupBarrier();
+  if (lid.x == 0u) {
+    var acc = 0u;
+    for (var k = 0u; k < 256u; k++) { let v = part[k]; part[k] = acc; acc += v; }
+  }
+  workgroupBarrier();
+  var acc = part[lid.x];
+  for (var k = lo; k < hi; k++) {
+    let v = atomicLoad(&HC[k]);
+    HS[k] = acc;
+    atomicStore(&HC[tsz + k], acc);   // the fill's cursor
+    acc += v;
+  }
+  if (lid.x == 255u) { HS[tsz] = acc; }
+}
+@compute @workgroup_size(64)
+fn hfill(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= P.n.x) { return; }
+  let k = hkey(cell(X[id.x].xyz + D[id.x].xyz));
+  let slot = atomicAdd(&HC[P.n.w + k], 1u);
+  HI[slot] = id.x;
+}
+@compute @workgroup_size(64)
+fn hsolve(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  let wi = X[i].w;
+  let r = P.b.x;
+  var acc = vec3f(0.0);
+  var cnt = 0.0;
+  let c0 = cell(X[i].xyz + D[i].xyz);
+  for (var dz = -1; dz <= 1; dz++) {
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        let k = hkey(c0 + vec3i(dx, dy, dz));
+        for (var s = HS[k]; s < HS[k + 1u]; s++) {
+          let j = HI[s];
+          if (j == i) { continue; }
+          let wj = X[j].w;
+          let cj = cell(X[j].xyz + D[j].xyz);
+          if (any(cj != c0 + vec3i(dx, dy, dz))) { continue; }  // a hash collision from another cell
+          let ws = wi + wj;
+          if (ws == 0.0) { continue; }
+          let d = rel(i, j);
+          let l = length(d);
+          if (l >= r || l == 0.0) { continue; }
+          acc += (wi / ws) * (r - l) * (d / l);
+          cnt += 1.0;
+        }
+      }
+    }
+  }
+  DX[i] = vec4f(acc, cnt);
+}
+@compute @workgroup_size(64)
+fn happly(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  let d = DX[i];
+  if (d.w > 0.0) { mv(i, d.xyz / max(1.0, 0.5 * d.w)); }
+}
+
+@compute @workgroup_size(64)
+fn velocity(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  let p = X[i];
+  let dd = D[i].xyz;
+  let v = dd / P.g.w;
+  if (p.w > 0.0) { V[i] = vec4f(v * P.a.y, 0.0); } else { V[i] = vec4f(v, 0.0); }
+  // The position += D in fixed point: D * 2^8 split exactly into whole high units and a fraction of one (exact float steps),
+  // the fraction scaled to the low word (2^32 of them per high unit), the low word added with its carry.
+  let a = dd * 256.0;
+  let wh = floor(a);
+  let fr = (a - wh) * 4294967296.0;
+  let lo0 = PL[i].xyz;
+  let add = vec3u(min(fr, vec3f(4294967040.0)));
+  let lo1 = lo0 + add;
+  let carry = vec3i(select(vec3u(0u), vec3u(1u), lo1 < lo0));
+  PL[i] = vec4u(lo1, 0u);
+  PH[i] = vec4i(PH[i].xyz + vec3i(wh) + carry, 0);
+  X[i] = vec4f(fixed_pos(i), p.w);
+  D[i] = vec4f(0.0);
+}
+
+@compute @workgroup_size(1)
+fn tick() { T[0] = T[0] + 1u; }
+
+// ---- contact beyond particles (contact.faces): one thread per sample, its push shared by its corners (Jacobi, fixed point).
+fn acc_add(i: u32, d: vec3f) {
+  let q = vec3i(round(d * FX));
+  atomicAdd(&ACC[4u * i], q.x); atomicAdd(&ACC[4u * i + 1u], q.y); atomicAdd(&ACC[4u * i + 2u], q.z); atomicAdd(&ACC[4u * i + 3u], 1);
+}
+@compute @workgroup_size(64)
+fn faces(@builtin(global_invocation_id) id: vec3u) {
+  let si = id.x;
+  if (si >= P.m.y) { return; }
+  let t = SAMP[si];
+  var mm = 3u;
+  if (t.z == 0xffffffffu) { mm = 2u; }
+  let bw = 1.0 / f32(mm);
+  let th = P.a.z;
+  let t1 = tnow() + P.g.w;
+  var cc = vec3f(0.0);
+  var den = 0.0;
+  for (var k = 0u; k < mm; k++) { let v = t[k]; cc += bw * (X[v].xyz + D[v].xyz); den += X[v].w * bw * bw; }
+  if (den == 0.0) { return; }
+  for (var c = R.start; c < R.start + R.count; c++) {
+    let moving = COL[4u * c].w > 0.0;
+    let pose1 = pose_at(c, t1);
+    var lc = cc;
+    if (moving) { lc = qrot(qconj(pose1.q), cc - pose1.p); }
+    lc = query_point(c, lc, t1);
+    var s = sdf(c, lc);
+    s.x -= growth(c, lc, t1);
+    if (s.x >= th) { continue; }
+    var nrm = s.yzw;
+    if (moving) { nrm = qrot(pose1.q, nrm); }
+    let sc = (th - s.x) / den;
+    for (var k = 0u; k < mm; k++) { let v = t[k]; acc_add(v, X[v].w * bw * sc * nrm); }
+  }
+}
+// Each particle moves by the mean of the pushes it was given, and the accumulator is cleared.
+@compute @workgroup_size(64)
+fn accapply(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  let cnt = atomicExchange(&ACC[4u * i + 3u], 0);
+  let q = vec3i(atomicExchange(&ACC[4u * i], 0), atomicExchange(&ACC[4u * i + 1u], 0), atomicExchange(&ACC[4u * i + 2u], 0));
+  if (cnt > 0) { mv(i, vec3f(q) / (FX * f32(cnt))); }
+}
+
+// ---- cloth against cloth by faces: triangles hashed by centroid (cell P.c.y), each particle against the triangles round it.
+fn tcell(p: vec3f) -> vec3i { return vec3i(floor(p / P.c.y)); }
+fn tkey(c: vec3i) -> u32 {
+  let u = bitcast<vec3u>(c);
+  return ((u.x * 73856093u) ^ (u.y * 19349663u) ^ (u.z * 83492791u)) & (P.m.z - 1u);
+}
+fn tcent(t: u32) -> vec3f { let q = TRI[t]; return ((X[q.x].xyz + D[q.x].xyz) + (X[q.y].xyz + D[q.y].xyz) + (X[q.z].xyz + D[q.z].xyz)) / 3.0; }
+@compute @workgroup_size(64)
+fn thclear(@builtin(global_invocation_id) id: vec3u) { if (id.x < P.m.z) { atomicStore(&THC[id.x], 0u); } }
+@compute @workgroup_size(64)
+fn thcount(@builtin(global_invocation_id) id: vec3u) { if (id.x >= P.m.x) { return; } atomicAdd(&THC[tkey(tcell(tcent(id.x)))], 1u); }
+var<workgroup> tpart: array<u32, 256>;
+@compute @workgroup_size(256)
+fn thscan(@builtin(local_invocation_id) lid: vec3u) {
+  let tsz = P.m.z;
+  let per = (tsz + 255u) / 256u;
+  let lo = min(lid.x * per, tsz);
+  let hi = min(lo + per, tsz);
+  var s = 0u;
+  for (var k = lo; k < hi; k++) { s += atomicLoad(&THC[k]); }
+  tpart[lid.x] = s;
+  workgroupBarrier();
+  if (lid.x == 0u) { var acc = 0u; for (var k = 0u; k < 256u; k++) { let v = tpart[k]; tpart[k] = acc; acc += v; } }
+  workgroupBarrier();
+  var acc = tpart[lid.x];
+  for (var k = lo; k < hi; k++) { let v = atomicLoad(&THC[k]); THS[k] = acc; atomicStore(&THC[tsz + k], acc); acc += v; }
+  if (lid.x == 255u) { THS[tsz] = acc; }
+}
+@compute @workgroup_size(64)
+fn thfill(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= P.m.x) { return; }
+  let slot = atomicAdd(&THC[P.m.z + tkey(tcell(tcent(id.x)))], 1u);
+  THI[slot] = id.x;
+}
+fn skipped(v: u32) -> bool { return RING[(P.n.x + 1u) + RING[P.n.x] + v] != 0u; }
+fn in_ring(i: u32, v: u32) -> bool {
+  for (var s = RING[i]; s < RING[i + 1u]; s++) { if (RING[(P.n.x + 1u) + s] == v) { return true; } }
+  return false;
+}
+@compute @workgroup_size(64)
+fn tsolve(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  let wi = X[i].w;
+  if (wi == 0.0 || skipped(i)) { return; }
+  let th = P.c.x;
+  let pi = X[i].xyz + D[i].xyz;
+  let c0 = tcell(pi);
+  for (var dz = -1; dz <= 1; dz++) { for (var dy = -1; dy <= 1; dy++) { for (var dx = -1; dx <= 1; dx++) {
+    let cc = c0 + vec3i(dx, dy, dz);
+    let k = tkey(cc);
+    for (var s = THS[k]; s < THS[k + 1u]; s++) {
+      let t = THI[s];
+      if (any(tcell(tcent(t)) != cc)) { continue; }
+      let q = TRI[t];
+      if (q.x == i || q.y == i || q.z == i) { continue; }
+      if (in_ring(i, q.x) || in_ring(i, q.y) || in_ring(i, q.z) || skipped(q.x) || skipped(q.y) || skipped(q.z)) { continue; }
+      if (tangled_p(i) && tangled_t(t)) { continue; }
+      // differences about the triangle's first corner (f32 keeps them exact enough at cloth scale)
+      let b = rel(q.y, q.x); let c = rel(q.z, q.x); let pa = rel(i, q.x);
+      let nr = cross(b, c);
+      let nl = length(nr);
+      if (nl < 1e-14) { continue; }
+      let nh = nr / nl;
+      let d = dot(pa, nh);
+      let bp = X[q.y].xyz - X[q.x].xyz; let cp = X[q.z].xyz - X[q.x].xyz;
+      let dp = dot(X[i].xyz - X[q.x].xyz, cross(bp, cp));
+      if (abs(d) >= th) { if (dp * d >= 0.0 || abs(d) > 4.0 * th) { continue; } }
+      let v2 = pa - d * nh;
+      let d00 = dot(b, b); let d01 = dot(b, c); let d11 = dot(c, c); let d20 = dot(v2, b); let d21 = dot(v2, c);
+      let dd = d00 * d11 - d01 * d01;
+      if (abs(dd) < 1e-30) { continue; }
+      let bv = (d11 * d20 - d01 * d21) / dd; let bwt = (d00 * d21 - d01 * d20) / dd; let bu = 1.0 - bv - bwt;
+      if (bu < 0.0 || bv < 0.0 || bwt < 0.0) { continue; }
+      var sg = 1.0;
+      if (dp < 0.0) { sg = -1.0; } else if (dp == 0.0 && d < 0.0) { sg = -1.0; }
+      let cval = sg * d - th;
+      if (cval >= 0.0) { continue; }
+      let ws = vec3f(X[q.x].w, X[q.y].w, X[q.z].w);
+      let bs = vec3f(bu, bv, bwt);
+      let den2 = wi + dot(bs * bs, ws);
+      if (den2 <= 0.0) { continue; }
+      let lam = -cval / den2;
+      acc_add(i, wi * lam * sg * nh);
+      acc_add(q.x, -ws.x * lam * bs.x * sg * nh);
+      acc_add(q.y, -ws.y * lam * bs.y * sg * nh);
+      acc_add(q.z, -ws.z * lam * bs.z * sg * nh);
+    }
+  } } }
+}
+
+// ---- the pinch pass (Cpu::pinch): the two nearest colliders within the thickness; a gap under twice the thickness slides the
+// particle along n_a + n_b by what opens it, at most P.c.z; the slide goes into the fixed-point position (no velocity).
+@compute @workgroup_size(64)
+fn pinch(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  let pw = X[i].w;
+  if (pw == 0.0) { return; }
+  let th = P.a.z;
+  let slide = P.c.z;
+  if (slide <= 0.0) { return; }
+  let t1 = tnow() + P.g.w;
+  let p = X[i].xyz + D[i].xyz;
+  var da = 1e9; var db = 1e9;
+  var na = vec3f(0.0); var nb = vec3f(0.0);
+  for (var c = 0u; c < P.n.z; c++) {
+    let moving = COL[4u * c].w > 0.0;
+    let pose1 = pose_at(c, t1);
+    var lp = p;
+    if (moving) { lp = qrot(qconj(pose1.q), p - pose1.p); }
+    lp = query_point(c, lp, t1);
+    var s = sdf(c, lp);
+    s.x -= growth(c, lp, t1);
+    if (s.x >= 2.0 * th) { continue; }
+    var nrm = s.yzw;
+    if (moving) { nrm = qrot(pose1.q, nrm); }
+    if (s.x < da) { db = da; nb = na; da = s.x; na = nrm; }
+    else if (s.x < db) { db = s.x; nb = nrm; }
+  }
+  if (db >= 1e8) { return; }
+  let gap = da + db;
+  if (gap >= 2.0 * th) { return; }
+  let u = na + nb;
+  let ul = length(u);
+  if (ul < 1e-12) { return; }
+  let sl = min((2.0 * th - gap) / max(ul, 0.2), slide);
+  let dd = u * (sl / ul);
+  let a = dd * 256.0;
+  let wh = floor(a);
+  let fr = (a - wh) * 4294967296.0;
+  let lo0 = PL[i].xyz;
+  let add = vec3u(min(fr, vec3f(4294967040.0)));
+  let lo1 = lo0 + add;
+  let carry = vec3i(select(vec3u(0u), vec3u(1u), lo1 < lo0));
+  PL[i] = vec4u(lo1, 0u);
+  PH[i] = vec4i(PH[i].xyz + vec3i(wh) + carry, 0);
+  X[i] = vec4f(fixed_pos(i), pw);
+}
+
+// ---- edge-edge proximity (Cpu::cloth_self_edges): edges hashed by midpoint (cell P.c.w) into the triangle hash's buffers.
+fn ecell(p: vec3f) -> vec3i { return vec3i(floor(p / P.c.w)); }
+fn emid(e: u32) -> vec3f { let q = EDGE[e]; return ((X[q.x].xyz + D[q.x].xyz) + (X[q.y].xyz + D[q.y].xyz)) * 0.5; }
+@compute @workgroup_size(64)
+fn ehcount(@builtin(global_invocation_id) id: vec3u) { if (id.x >= P.m.w) { return; } atomicAdd(&THC[tkey(ecell(emid(id.x)))], 1u); }
+@compute @workgroup_size(64)
+fn ehfill(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= P.m.w) { return; }
+  let slot = atomicAdd(&THC[P.m.z + tkey(ecell(emid(id.x)))], 1u);
+  THI[slot] = id.x;
+}
+// The parameters (s, t) of the closest points of segments p1 p2 and q1 q2 (Ericson 5.1.9), as solver.rs seg_seg; w = 0 when both are points.
+fn seg_seg(p1: vec3f, p2: vec3f, q1: vec3f, q2: vec3f) -> vec3f {
+  let d1 = p2 - p1; let d2 = q2 - q1; let r = p1 - q1;
+  let a = dot(d1, d1); let e = dot(d2, d2); let f = dot(d2, r);
+  let eps = 1e-30;
+  if (a <= eps && e <= eps) { return vec3f(0.0, 0.0, 0.0); }
+  var s = 0.0; var t = 0.0;
+  if (a <= eps) { s = 0.0; t = clamp(f / e, 0.0, 1.0); }
+  else {
+    let c = dot(d1, r);
+    if (e <= eps) { t = 0.0; s = clamp(-c / a, 0.0, 1.0); }
+    else {
+      let b = dot(d1, d2);
+      let den = a * e - b * b;
+      if (den != 0.0) { s = clamp((b * f - c * e) / den, 0.0, 1.0); } else { s = 0.0; }
+      t = (b * s + f) / e;
+      if (t < 0.0) { t = 0.0; s = clamp(-c / a, 0.0, 1.0); }
+      else if (t > 1.0) { t = 1.0; s = clamp((b - c) / a, 0.0, 1.0); }
+    }
+  }
+  return vec3f(s, t, 1.0);
+}
+@compute @workgroup_size(64)
+fn esolve(@builtin(global_invocation_id) id: vec3u) {
+  let e1 = id.x;
+  if (e1 >= P.m.w) { return; }
+  let th = P.c.x;
+  let q1 = EDGE[e1];
+  let a = q1.x; let b = q1.y;
+  if (skipped(a) || skipped(b)) { return; }
+  let pa = X[a].xyz + D[a].xyz; let pb = X[b].xyz + D[b].xyz;
+  let m1 = (pa + pb) * 0.5;
+  let h1 = 0.5 * length(pb - pa);
+  let c0 = ecell(m1);
+  for (var dz = -1; dz <= 1; dz++) { for (var dy = -1; dy <= 1; dy++) { for (var dx = -1; dx <= 1; dx++) {
+    let cc = c0 + vec3i(dx, dy, dz);
+    let k = tkey(cc);
+    for (var s0 = THS[k]; s0 < THS[k + 1u]; s0++) {
+      let e2 = THI[s0];
+      if (e2 <= e1) { continue; }
+      let m2 = emid(e2);
+      if (any(ecell(m2) != cc)) { continue; }
+      let q2 = EDGE[e2];
+      let c = q2.x; let d = q2.y;
+      if (a == c || a == d || b == c || b == d || skipped(c) || skipped(d)) { continue; }
+      if ((tangled_p(a) || tangled_p(b)) && (tangled_p(c) || tangled_p(d))) { continue; }
+      let pc = X[c].xyz + D[c].xyz; let pd = X[d].xyz + D[d].xyz;
+      let rr = h1 + 0.5 * length(pd - pc) + th;
+      let dm = m1 - m2;
+      if (dot(dm, dm) > rr * rr) { continue; }
+      let wa = X[a].w; let wb = X[b].w; let wc = X[c].w; let wd = X[d].w;
+      if (wa + wb + wc + wd == 0.0) { continue; }
+      let st = seg_seg(pa, pb, pc, pd);
+      if (st.z == 0.0) { continue; }
+      let s = st.x; let t = st.y;
+      let p1 = pa + (pb - pa) * s; let p2 = pc + (pd - pc) * t;
+      let dv = p1 - p2;
+      let dist = length(dv);
+      if (dist == 0.0) { continue; }
+      let n = dv / dist;
+      let dvp = (X[a].xyz + (X[b].xyz - X[a].xyz) * s) - (X[c].xyz + (X[d].xyz - X[c].xyz) * t);
+      var sg = 1.0;
+      if (dot(dvp, n) < 0.0) { sg = -1.0; }
+      if (dist >= th && (sg > 0.0 || dist > 4.0 * th)) { continue; }
+      let cval = sg * dist - th;
+      if (cval >= 0.0) { continue; }
+      let ba = 1.0 - s; let bb = s; let bc = 1.0 - t; let bd = t;
+      let den = wa * ba * ba + wb * bb * bb + wc * bc * bc + wd * bd * bd;
+      if (den <= 0.0) { continue; }
+      let lam = -cval / den;
+      acc_add(a, wa * ba * lam * sg * n);
+      acc_add(b, wb * bb * lam * sg * n);
+      acc_add(c, -wc * bc * lam * sg * n);
+      acc_add(d, -wd * bd * lam * sg * n);
+    }
+  } } }
+}
+
+// ---- the untangler (Cpu::untangle)
+fn ucap() -> u32 { return bitcast<u32>(P.u.z); }
+fn upt() -> u32 { return bitcast<u32>(P.u.w); }
+fn uflag(i: u32) -> u32 { return 4u + 4u * upt() + i; }
+fn tangled_p(i: u32) -> bool { if (P.u.x <= 0.0) { return false; } return atomicLoad(&UC[uflag(i)]) != 0u; }
+fn tangled_t(t: u32) -> bool { if (P.u.x <= 0.0) { return false; } return atomicLoad(&UC[uflag(P.n.x + t)]) != 0u; }
+fn pair_key(a: u32, b: u32) -> u32 { return (min(a, b) << 16u) | max(a, b); }
+fn pair_bucket(k: u32) -> u32 { return ((k * 2654435761u) ^ (k >> 15u)) & (upt() - 1u); }
+@compute @workgroup_size(64)
+fn uclear(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x < 4u + 4u * upt() + P.n.x + P.m.x) { atomicStore(&UC[id.x], 0u); }
+}
+// Whether segment pq crosses triangle abc strictly (check.rs seg_tri; ends strictly on opposite sides beyond 1e-9 of the lengths).
+fn seg_tri(p: vec3f, q: vec3f, a: vec3f, b: vec3f, c: vec3f) -> bool {
+  let d = q - p; let e1 = b - a; let e2 = c - a;
+  let nrm = cross(e1, e2); let nl = length(nrm);
+  if (nl == 0.0) { return false; }
+  let tol = 1e-9 * (length(d) + length(e1) + length(e2));
+  let dp = dot(p - a, nrm) / nl; let dq = dot(q - a, nrm) / nl;
+  if (!((dp > tol && dq < -tol) || (dp < -tol && dq > tol))) { return false; }
+  let h = cross(d, e2); let det = dot(e1, h);
+  if (abs(det) < 1e-30) { return false; }
+  let f = 1.0 / det; let s = p - a; let u = f * dot(s, h);
+  if (u < 0.0 || u > 1.0) { return false; }
+  let qq = cross(s, e1); let v = f * dot(d, qq);
+  if (v < 0.0 || u + v > 1.0) { return false; }
+  let t = f * dot(e2, qq);
+  return t > 0.0 && t < 1.0;
+}
+fn ufile(key: u32, k: u32) {
+  let b = 4u + 4u * pair_bucket(key);
+  let slot = atomicAdd(&UC[b], 1u);
+  if (slot < 2u) { atomicStore(&UC[b + 1u + slot], k); atomicStore(&UC[b + 3u], key); }
+}
+@compute @workgroup_size(64)
+fn udetect(@builtin(global_invocation_id) id: vec3u) {
+  let e = id.x;
+  if (e >= P.m.w) { return; }
+  let q1 = EDGE[e];
+  let a = q1.x; let b = q1.y;
+  let pa = X[a].xyz + D[a].xyz; let pb = X[b].xyz + D[b].xyz;
+  let c0 = tcell((pa + pb) * 0.5);
+  let nr2 = P.u.y;
+  for (var dz = -2; dz <= 2; dz++) { for (var dy = -2; dy <= 2; dy++) { for (var dx = -2; dx <= 2; dx++) {
+    let cc = c0 + vec3i(dx, dy, dz);
+    let kk = tkey(cc);
+    for (var s0 = THS[kk]; s0 < THS[kk + 1u]; s0++) {
+      let t = THI[s0];
+      if (any(tcell(tcent(t)) != cc)) { continue; }
+      let q = TRI[t];
+      if (q.x == a || q.y == a || q.z == a || q.x == b || q.y == b || q.z == b) { continue; }
+      if (nr2 > 0.0) {
+        let ra = X0[a].xyz - X0[q.x].xyz; let rb = X0[b].xyz - X0[q.x].xyz;
+        if (dot(ra, ra) < nr2 && dot(rb, rb) < nr2) { continue; }
+      }
+      let ta = X[q.x].xyz + D[q.x].xyz; let tb = X[q.y].xyz + D[q.y].xyz; let tc = X[q.z].xyz + D[q.z].xyz;
+      if (!seg_tri(pa, pb, ta, tb, tc)) { continue; }
+      let nr = cross(tb - ta, tc - ta); let nl = length(nr);
+      if (nl == 0.0) { continue; }
+      let n = nr / nl;
+      let du = dot(pa - ta, n); let dw = dot(pb - ta, n);
+      if (du - dw == 0.0) { continue; }
+      let s = du / (du - dw);
+      let pp = pa + (pb - pa) * s;
+      let k = atomicAdd(&UC[0], 1u);
+      if (k >= ucap()) { continue; }
+      var ka = 0xffffffffu; var kb = 0xffffffffu;
+      if (q1.z != 0xffffffffu) { ka = pair_key(q1.z, t); ufile(ka, k); }
+      if (q1.w != 0xffffffffu) { kb = pair_key(q1.w, t); ufile(kb, k); }
+      HIT[3u * k] = vec4f(pp, du);
+      HIT[3u * k + 1u] = vec4f(n, dw);
+      HIT[3u * k + 2u] = vec4f(bitcast<f32>(e), bitcast<f32>(t), bitcast<f32>(ka), bitcast<f32>(kb));
+      atomicStore(&UC[uflag(a)], 1u); atomicStore(&UC[uflag(b)], 1u);
+      atomicStore(&UC[uflag(q.x)], 1u); atomicStore(&UC[uflag(q.y)], 1u); atomicStore(&UC[uflag(q.z)], 1u);
+      atomicStore(&UC[uflag(P.n.x + t)], 1u);
+      if (q1.z != 0xffffffffu) { atomicStore(&UC[uflag(P.n.x + q1.z)], 1u); }
+      if (q1.w != 0xffffffffu) { atomicStore(&UC[uflag(P.n.x + q1.w)], 1u); }
+    }
+  } } }
+}
+// The other hit of a generic pair (two hits under the key), 0xffffffff when the pair holds another number or another key.
+fn uneighbour(key: u32, k: u32) -> u32 {
+  if (key == 0xffffffffu) { return 0xffffffffu; }
+  let b = 4u + 4u * pair_bucket(key);
+  if (atomicLoad(&UC[b]) != 2u || atomicLoad(&UC[b + 3u]) != key) { return 0xffffffffu; }
+  let h0 = atomicLoad(&UC[b + 1u]); let h1 = atomicLoad(&UC[b + 2u]);
+  if (h0 == k) { return h1; }
+  if (h1 == k) { return h0; }
+  return 0xffffffffu;
+}
+@compute @workgroup_size(64)
+fn uapply(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x;
+  if (k >= min(atomicLoad(&UC[0]), ucap())) { return; }
+  let h0 = HIT[3u * k]; let h1 = HIT[3u * k + 1u]; let h2 = HIT[3u * k + 2u];
+  let pp = h0.xyz; let n = h1.xyz; let du = h0.w; let dw = h1.w;
+  let e = bitcast<u32>(h2.x); let t = bitcast<u32>(h2.y);
+  var g = vec3f(0.0);
+  for (var m = 0u; m < 2u; m++) {
+    var key = bitcast<u32>(h2.z);
+    if (m == 1u) { key = bitcast<u32>(h2.w); }
+    let o = uneighbour(key, k);
+    if (o == 0xffffffffu) { continue; }
+    let d = pp - HIT[3u * o].xyz;
+    let l = length(d);
+    if (l > 0.0) { g += d / l; }
+  }
+  let q = TRI[t];
+  if (dot(g, g) == 0.0) {
+    // no contour neighbour: toward the crossed triangle's nearest boundary point (Cpu::untangle's fallback)
+    let ta = X[q.x].xyz + D[q.x].xyz; let tb = X[q.y].xyz + D[q.y].xyz; let tc = X[q.z].xyz + D[q.z].xyz;
+    var bd = 1e30; var bq = vec3f(0.0);
+    for (var m = 0u; m < 3u; m++) {
+      var p0 = ta; var p1 = tb;
+      if (m == 1u) { p0 = tb; p1 = tc; } else if (m == 2u) { p0 = tc; p1 = ta; }
+      let ee = p1 - p0; let l2 = dot(ee, ee);
+      var s = 0.0;
+      if (l2 > 0.0) { s = clamp(dot(pp - p0, ee) / l2, 0.0, 1.0); }
+      let qq = p0 + ee * s;
+      let dd = dot(pp - qq, pp - qq);
+      if (dd < bd) { bd = dd; bq = qq; }
+    }
+    if (bd == 0.0 || bd >= 1e30) { return; }
+    g = (pp - bq) / sqrt(bd);
+  }
+  let q1 = EDGE[e]; let a = q1.x; let b = q1.y;
+  let pa = X[a].xyz + D[a].xyz; let pb = X[b].xyz + D[b].xyz;
+  let dp = n + (pb - pa) / (du - dw);
+  let dl = dot(g, dp);
+  if (dl == 0.0) { return; }
+  var sg = 1.0;
+  if (dl > 0.0) { sg = -1.0; }
+  let we = X[a].w + X[b].w;
+  let wt = X[q.x].w + X[q.y].w + X[q.z].w;
+  if (we + wt == 0.0) { return; }
+  let step = P.u.x;
+  let se = sg * step * wt / (we + wt);
+  let st = -sg * step * we / (we + wt);
+  if (X[a].w > 0.0) { acc_add(a, se * n); }
+  if (X[b].w > 0.0) { acc_add(b, se * n); }
+  if (X[q.x].w > 0.0) { acc_add(q.x, st * n); }
+  if (X[q.y].w > 0.0) { acc_add(q.y, st * n); }
+  if (X[q.z].w > 0.0) { acc_add(q.z, st * n); }
+}
+// Each particle's mean push into the fixed-point position itself (a geometric correction, no velocity), as the pinch pass moves.
+@compute @workgroup_size(64)
+fn accapply_pos(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= P.n.x) { return; }
+  let cnt = atomicExchange(&ACC[4u * i + 3u], 0);
+  let q = vec3i(atomicExchange(&ACC[4u * i], 0), atomicExchange(&ACC[4u * i + 1u], 0), atomicExchange(&ACC[4u * i + 2u], 0));
+  if (cnt == 0) { return; }
+  let dd = vec3f(q) / (FX * f32(cnt));
+  let a = dd * 256.0;
+  let wh = floor(a);
+  let fr = (a - wh) * 4294967296.0;
+  let lo0 = PL[i].xyz;
+  let add = vec3u(min(fr, vec3f(4294967040.0)));
+  let lo1 = lo0 + add;
+  let carry = vec3i(select(vec3u(0u), vec3u(1u), lo1 < lo0));
+  PL[i] = vec4u(lo1, 0u);
+  PH[i] = vec4i(PH[i].xyz + vec3i(wh) + carry, 0);
+  X[i] = vec4f(fixed_pos(i), X[i].w);
+}
+
+// ---- Rayleigh stiffness damping at the velocity level (Cpu::rayleigh): per constraint, its relative velocity along the gradient
+// vn goes to vn / (1 + k), k = h beta den / alpha (beta: b.z in plane, b.w bending; the tri strain's alpha is 1). Positions are
+// the substep's end (velocity has run: D is zero, X is the new position). One colour per dispatch, so no particle is shared.
+@compute @workgroup_size(64)
+fn vdamp(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= R.count) { return; }
+  let c = R.start + id.x;
+  let ia = CI[3u * c]; let ib = CI[3u * c + 1u];
+  let fa = CF[3u * c]; let fb = CF[3u * c + 1u]; let fc = CF[3u * c + 2u];
+  let kind = ia.x;
+  var ids = vec4u(0u); var g0 = vec3f(0.0); var g1 = vec3f(0.0); var g2 = vec3f(0.0); var g3 = vec3f(0.0);
+  var m = 0u; var alpha = 0.0; var beta = P.b.z;
+  if (kind == 0u) {
+    let d = rel(ia.y, ia.z); let l = length(d);
+    if (l == 0.0 || (l < fa.x && fa.z == 0.0)) { return; }
+    alpha = fa.y; if (l < fa.x) { alpha = fa.y * fa.z; }
+    ids = vec4u(ia.y, ia.z, 0u, 0u); g0 = d / l; g1 = -g0; m = 2u;
+  } else if (kind == 1u) {
+    beta = P.b.w;
+    let id0 = ia.w; let id1 = ib.x; let id2 = ia.y; let id3 = ia.z;
+    let a1 = rel(id0, id2); let a2 = rel(id1, id2); let e = rel(id3, id2);
+    let el = length(e); let n1 = cross(a1, a1 - e); let n2 = cross(a2 - e, a2);
+    let l1 = dot(n1, n1); let l2 = dot(n2, n2);
+    if (el < 1e-30 || l1 < 1e-30 || l2 < 1e-30) { return; }
+    let A = n1 / l1; let B = n2 / l2;
+    ids = vec4u(id0, id1, id2, id3);
+    g0 = -(A * el); g1 = -(B * el);
+    g2 = -(A * (dot(a1 - e, e) / el) + B * (dot(a2 - e, e) / el));
+    g3 = -(A * (-dot(a1, e) / el) - B * (dot(a2, e) / el));
+    m = 4u; alpha = fa.y;
+  } else if (kind == 2u) {
+    let u = rel(ia.z, ia.y); let v = rel(ia.w, ia.y);
+    let lu = length(u); let lv = length(v);
+    if (lu < 1e-30 || lv < 1e-30) { return; }
+    let uh = u / lu; let vh = v / lv; let cs = dot(uh, vh);
+    g1 = (vh - uh * cs) / lu; g2 = (uh - vh * cs) / lv; g0 = -(g1 + g2);
+    ids = vec4u(ia.y, ia.z, ia.w, 0u); m = 3u; alpha = fa.y;
+  } else if (kind == 5u) {
+    let i = ia.y; let j = ia.z; let k = ia.w;
+    let e1 = rel(j, i); let e2 = rel(k, i);
+    let a = e1 * fa.x + e2 * fa.y; let b = e1 * fa.z + e2 * fa.w;
+    let la = length(a); let lb = length(b);
+    if (la == 0.0 || lb == 0.0) { return; }
+    let ah = a / la; let bh = b / lb;
+    let ca = vec3f(-(fa.x + fa.y), fa.x, fa.y); let cb = vec3f(-(fa.z + fa.w), fa.z, fa.w);
+    let cvs = vec3f(la - 1.0, lb - 1.0, dot(a, b));
+    var e2s = 0.0;
+    for (var q = 0u; q < 3u; q++) {
+      var cv = cvs[q]; var comp = fb[q];
+      if (q < 2u && cv < 0.0) { if (fb.w > 0.0 && cv < -fb.w) { cv += fb.w; } else if (fc[q] == 0.0) { continue; } else { comp *= fc[q]; } }
+      if (comp <= 0.0) { continue; }
+      e2s += cv * cv / comp; let s = cv / comp;
+      if (q == 0u) { g0 += s * ca.x * ah; g1 += s * ca.y * ah; g2 += s * ca.z * ah; }
+      else if (q == 1u) { g0 += s * cb.x * bh; g1 += s * cb.y * bh; g2 += s * cb.z * bh; }
+      else { g0 += s * (b * ca.x + a * cb.x); g1 += s * (b * ca.y + a * cb.y); g2 += s * (b * ca.z + a * cb.z); }
+    }
+    let cval = sqrt(e2s);
+    if (cval < 1e-12) { return; }
+    g0 /= cval; g1 /= cval; g2 /= cval;
+    ids = vec4u(i, j, k, 0u); m = 3u; alpha = 1.0;
+  } else { return; }
+  if (beta <= 0.0 || alpha <= 0.0) { return; }
+  let gs = array<vec3f, 4>(g0, g1, g2, g3);
+  var den = 0.0; var vn = 0.0;
+  for (var q = 0u; q < m; q++) { den += X[ids[q]].w * dot(gs[q], gs[q]); vn += dot(gs[q], V[ids[q]].xyz); }
+  if (den <= 0.0) { return; }
+  let kk = P.g.w * beta * den / alpha;
+  let dvn = -vn * kk / (1.0 + kk);
+  for (var q = 0u; q < m; q++) { let w = X[ids[q]].w; if (w > 0.0) { V[ids[q]] = vec4f(V[ids[q]].xyz + (w * dvn / den) * gs[q], 0.0); } }
+}

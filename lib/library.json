@@ -1,0 +1,14 @@
+{
+  "format": "robutler.library/1",
+  "name": "shared",
+  "license": "LicenseRef-Robutler-Source-Available",
+  "peers": {
+    "@hocuspocus/common": "npm:@hocuspocus/common@3.1.4",
+    "@hocuspocus/provider": "npm:@hocuspocus/provider@3.1.4",
+    "@lifeomic/attempt": "npm:@lifeomic/attempt@3.1.0",
+    "isomorphic.js": "npm:isomorphic.js@0.2.5",
+    "lib0": "npm:lib0@0.2.117",
+    "y-protocols": "npm:y-protocols@1.0.7",
+    "yjs": "npm:yjs@13.6.30"
+  }
+}

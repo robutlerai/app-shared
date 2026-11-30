@@ -1,0 +1,38 @@
+{
+  "format": "reda.engine-release/1",
+  "engine": "reda-cad-sketch",
+  "crate": "reda-cad-sketch-wasm",
+  "abi": 1,
+  "module": {
+    "file": "reda_cad_sketch_wasm.wasm",
+    "sha256": "622510f3fb90426500fef6ef62a84c7eb1302731781f2a001e2332bec2b4b651",
+    "bytes": 529281
+  },
+  "facade": {
+    "from": "crates/engines/reda-cad-sketch-wasm/js/",
+    "files": {
+      "cad-sketch.mjs": {
+        "sha256": "8196e44e8036ed28fdbc3d150a0648618d59ee2d42897f4a664dbe974aa2b9ce",
+        "copied": "verbatim"
+      },
+      "cad-sketch-core.mjs": {
+        "sha256": "a52c3da0c69737f0f69eada0e47d05c0100a810741944f226039fa8240c4a473",
+        "copied": "verbatim"
+      },
+      "cad-sketch-worker.mjs": {
+        "sha256": "7d5e1c96ca90093d076a6b64b4fe218e4214b857d7973677d4dc605f5624a1df",
+        "copied": "one change: its import of cad-sketch-core.mjs carries ?v=1, the app pin rule (an unpinned and a pinned URL of one module load two copies)"
+      }
+    }
+  },
+  "commit": "766352f6",
+  "commitTitle": "FA-PATTERN-EDIT: bspline_length, a B-spline's length as a dimension row (on CAD-SKETCH 4, 21b7b666)",
+  "build": "reda-engines branch fa-pattern-edit at 766352f6 (main 4b40facd + the bspline_length row), built 2026-11-09 by lane FA-PATTERN-EDIT: cargo build -p reda-cad-sketch-wasm --lib --target wasm32-unknown-unknown --profile release-wasm. NOT ON MAIN until the land queue takes 766352f6",
+  "gate": "tools/cad-sketch-gate.mjs on that build: 32/32 (the 28 before plus bspline_length native = wasm, solved and failed); old bytes: the 500-case corpus gives the same bytes through the previous module (3e42a431) and this one; mutation FPE01-FPE04 caught",
+  "budgetBytes": 1500000,
+  "budgetFrom": "reda-engines tools/cad-sketch-gate.mjs (CAD_SKETCH_WASM_BUDGET_BYTES default)",
+  "users": [
+    "eda (REDA, the 2D sketch view)",
+    "the fashion app (pattern pieces: the Pattern view editor, seam matching by bspline_length)"
+  ]
+}

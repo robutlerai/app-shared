@@ -1,0 +1,313 @@
+/*
+ * voice-ui.css — shared, polished layout for the voice widgets.
+ *
+ * Linked by the `voice` widget (served same-origin +
+ * ACAO from /widgets/shared). Each widget sets only its accent:
+ *   <style>:root { --accent: #6c8cff; }</style>
+ *
+ * Everything else (typography, spacing, orb hero, PTT, picker, transcript,
+ * states) lives here so the three widgets stay visually identical and easy to
+ * refine in one place.
+ */
+
+:root {
+  color-scheme: dark;
+  --accent: #6c8cff;
+  --fg: #f3f4f8;
+  --muted: color-mix(in srgb, var(--fg) 55%, transparent);
+  --line: color-mix(in srgb, var(--fg) 14%, transparent);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--fg);
+  /* deep base + a soft accent glow rising from the orb */
+  background:
+    radial-gradient(120% 80% at 50% 78%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 70%),
+    #0a0a0f;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55em;
+  padding: 0.95em 1em;
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5em;
+}
+.header > span:first-child { font-weight: 650; letter-spacing: 0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.state-pill {
+  flex: none;
+  display: inline-flex; align-items: center; gap: 0.4em;
+  font-size: 0.7em; font-weight: 600; text-transform: capitalize; letter-spacing: 0.03em;
+  padding: 0.28em 0.7em; border-radius: 999px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+.state-pill::before {
+  content: ""; width: 0.5em; height: 0.5em; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 6px var(--accent);
+  animation: voicepulse 1.6s ease-in-out infinite;
+}
+@keyframes voicepulse { 0%,100% { opacity: 0.45; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.15); } }
+
+/* Live view fills the column so nothing floats with dead space below, and
+   stretches its children so the transcript + PTT span the full width. */
+#live-ui { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; gap: 0.6em; }
+
+/* Talk controls live in a width-capped, centered tray so the hands-free toggle
+   + talk button never stretch edge-to-edge when the widget is maximised. */
+.live-controls { flex: none; display: flex; flex-direction: column; gap: 0.5em; width: 100%; max-width: 520px; margin: 0 auto; }
+
+.orb-wrap { position: relative; display: flex; align-items: center; justify-content: center; flex: 1 1 auto; min-height: 0; }
+#orb, #orb-idle { width: 260px; height: 260px; max-width: 100%; max-height: 100%; }
+/* The idle orb is pre-connect decoration only — keep it small so the connect
+   screen (button + input + hint) never overflows the widget. */
+#orb-idle { width: 150px; height: 150px; }
+/* Ambient mic/idle halo sits BEHIND the avatar (createBgHalo); the avatar is on
+   top and reacts only to the agent's audio. */
+#bg { position: absolute; inset: -6% -4%; z-index: 0; pointer-events: none; }
+/* The live orb fills the hero so its glow blooms + fades to transparent well
+   inside the canvas — no fixed-size square box. The drawn orb size is bounded in
+   voice-orb.js so it doesn't balloon on a large canvas. */
+#orb { position: relative; z-index: 1; width: 100%; height: 100%; }
+
+#avatar-picker { flex: none; margin: 0.1em 0; }
+
+/* On-device model picker (on-device/hybrid pipelines). Subtle pill that matches the chips. */
+.model-picker {
+  flex: none; align-self: center; max-width: 100%;
+  font: inherit; font-size: 0.68em; font-weight: 600;
+  color: var(--muted);
+  background-color: color-mix(in srgb, var(--fg) 5%, transparent);
+  border: 1px solid var(--line); border-radius: 999px;
+  padding: 0.32em 1.9em 0.32em 0.85em; cursor: pointer;
+  appearance: none; -webkit-appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23888' stroke-width='1.5' d='M3 5l3 3 3-3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 0.6em center; background-size: 0.7em;
+  transition: color 0.15s, border-color 0.15s;
+}
+.model-picker:hover { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.model-picker:focus { outline: none; border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+.model-picker option { background: #14141b; color: var(--fg); }
+/* Row of STT / LLM / TTS selects + the clone-voice button. */
+.model-pickers { display: flex; flex-wrap: wrap; gap: 0.3em; justify-content: center; align-items: center; max-width: 100%; }
+.model-pickers .model-picker { max-width: 46%; }
+/* The clone-voice <button> reuses .model-picker styling but has no chevron. */
+.voice-upload { background-image: none; padding-right: 0.85em; }
+
+/* Transcript floats over the lower half of the avatar as glass, bottom-anchored
+   and width-capped so it never stretches edge-to-edge in fullscreen. Older
+   lines dissolve into the avatar via the top fade. The CONTAINER ignores
+   pointer events so a drag in the gaps falls through to rotate the avatar; only
+   the bubbles capture them (so dragging a bubble selects text, not the avatar).
+   Wheel-scrolling works everywhere via a JS handler on the orb-wrap (the
+   transcript can't receive wheel itself while pointer-events:none). Bottom-
+   anchoring uses `margin-top:auto` on the first bubble — NOT
+   `justify-content:flex-end`, which breaks scroll-up in an overflowing flex
+   column (top content becomes unreachable). */
+.transcript {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 2;
+  max-width: 560px; margin-inline: auto;
+  max-height: 48%; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 0.4em;
+  padding: 2.4em 0.7em 0.6em; font-size: 0.86em;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 2.4em, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 2.4em, #000 100%);
+  /* Thin, subtly-visible scrollbar (the OS overlay auto-fades it when idle). */
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, currentColor 26%, transparent) transparent;
+}
+/* First bubble pushed down so a short transcript still sits at the bottom while
+   an overflowing one stays fully scrollable. */
+.transcript > .msg:first-child { margin-top: auto; }
+.transcript::-webkit-scrollbar { width: 6px; }
+.transcript::-webkit-scrollbar-track { background: transparent; }
+.transcript::-webkit-scrollbar-thumb { background: color-mix(in srgb, currentColor 26%, transparent); border-radius: 999px; }
+.transcript::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, currentColor 40%, transparent); }
+.transcript:empty { display: none; } /* no empty box before the first message */
+/* Glass bubbles — blur + hairline + shadow so text stays legible over a busy
+   avatar; fills are a touch more opaque than the old flat chips. */
+.msg {
+  pointer-events: auto;
+  /* Keep each bubble's natural height (don't shrink in the flex column); the
+     CONTAINER scrolls. A long reply just makes the transcript scroll — no
+     nested per-bubble scroll (which would fight the wheel-to-transcript). */
+  flex: 0 0 auto;
+  padding: 0.5em 0.78em; border-radius: 0.95em; max-width: 82%;
+  line-height: 1.4; word-break: break-word;
+  border: 1px solid var(--line);
+  -webkit-backdrop-filter: blur(12px) saturate(1.3);
+  backdrop-filter: blur(12px) saturate(1.3);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+}
+/* Hidden until it has text — lets the app RESERVE a bubble's DOM slot (the
+   user's, at turn start) so order stays user→reply even when the provider's
+   input transcription lags behind the reply. */
+.msg:empty { display: none; }
+.msg.user { align-self: flex-end; border-bottom-right-radius: 0.3em; background: color-mix(in srgb, var(--accent) 42%, #0a0a0f 30%); }
+.msg.agent { align-self: flex-start; border-bottom-left-radius: 0.3em; background: color-mix(in srgb, #14141b 62%, transparent); }
+
+/* Push-to-talk: a clear press-and-hold button (mic + verb). It compresses on
+   press; the accent ring confirms it's capturing. */
+.ptt {
+  width: 100%; flex: none;
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.5em;
+  padding: 0.95em; border-radius: 0.85em; cursor: pointer;
+  font: inherit; font-weight: 650; color: var(--fg);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  user-select: none; -webkit-user-select: none; touch-action: none;
+  transition: transform 0.08s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+.ptt .ptt-ico { width: 1.15em; height: 1.15em; flex: none; opacity: 0.92; }
+.ptt:hover { background: color-mix(in srgb, var(--accent) 34%, transparent); }
+.ptt.held {
+  background: color-mix(in srgb, var(--accent) 56%, transparent);
+  transform: scale(0.99);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.ptt.held .ptt-ico { animation: voicepulse 1.2s ease-in-out infinite; }
+.ptt[disabled] { opacity: 0.4; cursor: not-allowed; }
+.ptt.ghost { background: transparent; border-color: var(--line); font-weight: 500; opacity: 0.8; }
+.ptt.ghost:hover { opacity: 1; background: color-mix(in srgb, var(--fg) 5%, transparent); }
+
+/* Hands-free: a NON-interactive listening indicator — no button chrome, no
+   pointer cursor. A mic inside concentric pulsing rings reads as "live, just
+   speak". Turns warmer while the agent is the one speaking. */
+.listen {
+  width: 100%; flex: none;
+  display: flex; flex-direction: column; align-items: center; gap: 0.6em;
+  padding: 0.7em 0.95em; cursor: default; user-select: none;
+  color: var(--muted); font-weight: 550; font-size: 0.9em;
+}
+.listen-ring {
+  position: relative; width: 2.6em; height: 2.6em;
+  display: grid; place-items: center;
+}
+.listen-ring::before, .listen-ring::after {
+  content: ""; position: absolute; inset: 0; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  animation: listenpulse 2.2s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
+}
+.listen-ring::after { animation-delay: 1.1s; }
+.listen-mic {
+  width: 1.5em; height: 1.5em; color: var(--accent);
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 55%, transparent));
+}
+/* Agent's turn: the user isn't being captured — cool it down + slow the pulse. */
+.listen.speaking { color: color-mix(in srgb, var(--fg) 60%, transparent); }
+.listen.speaking .listen-ring::before, .listen.speaking .listen-ring::after {
+  border-color: color-mix(in srgb, var(--fg) 30%, transparent); animation-duration: 3.2s;
+}
+@keyframes listenpulse {
+  0% { transform: scale(0.55); opacity: 0.85; }
+  100% { transform: scale(1.5); opacity: 0; }
+}
+/* `.ptt`/`.listen` set an explicit `display`, which would override the UA
+   `[hidden]` rule — re-assert it so the mode swap actually hides one. */
+.ptt[hidden], .listen[hidden] { display: none; }
+
+.status { font-size: 0.78em; opacity: 0.72; min-height: 1.2em; text-align: center; }
+.status.error { color: #ff8585; opacity: 1; }
+.hint { font-size: 0.68em; opacity: 0.42; text-align: center; }
+
+.progress { height: 4px; border-radius: 2px; overflow: hidden; background: color-mix(in srgb, var(--fg) 12%, transparent); }
+.progress > div { height: 100%; width: 0%; background: var(--accent); transition: width 0.2s ease; }
+
+.banner { padding: 0.8em; border-radius: 0.6em; font-size: 0.85em; background: color-mix(in srgb, #ff8585 16%, transparent); }
+
+/* Connect screen — width-capped + centered so its buttons/input don't stretch
+   edge-to-edge when the widget is maximised. */
+.picker { display: flex; flex-direction: column; gap: 0.55em; width: 100%; max-width: 420px; margin: auto; }
+.picker label { font-size: 0.74em; opacity: 0.5; text-align: center; }
+.picker input {
+  font: inherit; text-align: center; padding: 0.7em 0.8em; border-radius: 0.55em;
+  color: var(--fg); background: color-mix(in srgb, var(--fg) 5%, transparent);
+  border: 1px solid var(--line);
+}
+.picker input:focus { outline: none; border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+
+[hidden] { display: none !important; }
+
+/* Header gear — opens the slide-over settings. Label takes the slack so the
+   pill + gear sit together on the right. */
+.header > span:first-child { flex: 1 1 auto; }
+.gear {
+  flex: none; cursor: pointer; font: inherit; font-size: 1.05em; line-height: 1;
+  padding: 0.2em 0.4em; border-radius: 0.5em; color: var(--muted);
+  background: transparent; border: 1px solid transparent;
+  transition: color 0.15s, background 0.15s, transform 0.2s;
+}
+.gear:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.settings-panel:not([hidden]) ~ * .gear, .gear:active { transform: rotate(40deg); }
+
+/* Slide-over settings panel — overlays the whole widget from the right. */
+.settings-panel {
+  position: fixed; inset: 0 0 0 auto; width: min(86%, 340px); z-index: 20;
+  display: flex; flex-direction: column; gap: 0.2em;
+  padding: 0.9em 1em 1.1em; overflow-y: auto;
+  background:
+    radial-gradient(120% 60% at 50% 0%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 70%),
+    #0c0c12;
+  border-left: 1px solid var(--line);
+  box-shadow: -16px 0 40px rgba(0,0,0,0.45);
+  animation: settings-in 0.18s ease;
+}
+@keyframes settings-in { from { transform: translateX(12%); opacity: 0; } to { transform: none; opacity: 1; } }
+.settings-head { display: flex; align-items: center; justify-content: space-between; font-weight: 650; margin-bottom: 0.4em; }
+.settings-head button { cursor: pointer; font: inherit; font-size: 1.2em; line-height: 1; color: var(--muted); background: transparent; border: none; padding: 0 0.2em; }
+.settings-head button:hover { color: var(--fg); }
+.settings-section { display: flex; flex-direction: column; gap: 0.45em; padding: 0.55em 0; border-top: 1px solid var(--line); }
+.settings-section > label { font-size: 0.72em; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; opacity: 0.55; }
+
+/* PTT / Hands-free segmented control. */
+.seg { display: flex; gap: 0.3em; }
+.seg-btn {
+  flex: 1; cursor: pointer; font: inherit; font-size: 0.8em; font-weight: 600;
+  padding: 0.5em 0.4em; border-radius: 0.6em; color: var(--muted);
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  border: 1px solid var(--line); transition: color 0.15s, background 0.15s, border-color 0.15s;
+}
+.seg-btn:hover { color: var(--fg); }
+.seg-btn.active { color: var(--fg); background: color-mix(in srgb, var(--accent) 22%, transparent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.seg-ico { width: 1.05em; height: 1.05em; flex: none; opacity: 0.85; }
+/* The input-mode toggle is a unified segmented control (icon + label) — the
+   ONE place you pick how you take a turn, distinct from the action below. */
+#input-mode { gap: 0.25em; padding: 0.2em; border-radius: 0.7em; background: color-mix(in srgb, var(--fg) 6%, transparent); border: 1px solid var(--line); }
+#input-mode .seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 0.4em; background: transparent; border-color: transparent; }
+#input-mode .seg-btn.active { background: color-mix(in srgb, var(--accent) 26%, transparent); border-color: color-mix(in srgb, var(--accent) 48%, transparent); box-shadow: 0 1px 5px color-mix(in srgb, var(--accent) 18%, transparent); }
+.sens-row { display: flex; flex-direction: column; gap: 0.3em; }
+.sens-row label { font-size: 0.72em; opacity: 0.6; }
+.sens-row input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+/* In-panel each model control stacks as: caption ABOVE a full-width select.
+   Stacking (vs an inline label) is what prevents horizontal overflow — a
+   <select>'s long option text ("whisper-large-v3-turbo · 809MB") would force
+   the row wider than the 340px panel without `min-width:0`. */
+.settings-panel .model-pickers { flex-direction: column; align-items: stretch; gap: 0.6em; }
+.settings-panel .model-row { display: flex; flex-direction: column; align-items: stretch; gap: 0.25em; min-width: 0; }
+.settings-panel .model-picker { width: 100%; max-width: 100%; min-width: 0; flex: 0 0 auto; text-overflow: ellipsis; }
+.settings-panel .voice-upload { align-self: flex-start; width: auto; }
+/* Per-row caption (uppercase eyebrow) so STT / LLM / TTS each read clearly. */
+.model-label { font-size: 0.66em; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; opacity: 0.5; }
+/* Small explanatory caption under a settings control (e.g. the Speech mode). */
+.settings-hint { margin: 0.15em 0 0; font-size: 0.7em; line-height: 1.35; opacity: 0.55; }
+/* Clone-voice toggle target: Upload / Record buttons revealed under the picker. */
+.voice-clone-panel { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4em; margin-top: 0.15em; }
+.voice-clone-panel .seg-btn { flex: 0 0 auto; }
+.voice-clone-panel .settings-hint { width: 100%; margin: 0; }
+.voice-upload.active { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.seg-btn.active { color: var(--fg); background: color-mix(in srgb, var(--accent) 22%, transparent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }

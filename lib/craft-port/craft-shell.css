@@ -1,0 +1,34 @@
+/* craft-port shell: the bar above the engine canvas and the loading / failure card.
+   Scoped under .cp; the collab-kit chrome (.ckit) mounts into #collabbar on the LEFT of the bar
+   (the topbar file menu lives on the left, CLAUDE.md). The light workspace palette of the house
+   (surface #fff, ink #1f2430, accent #7c3aed) with the class-based dark variant via data-theme,
+   which the shell sets from host.workspace.theme. */
+:root { --cp-bg: #ffffff; --cp-ink: #1f2430; --cp-muted: #6b7280; --cp-line: #e5e7eb; --cp-accent: #7c3aed; --cp-stage: #f5f5f7; }
+:root[data-theme="dark"] { --cp-bg: #15171c; --cp-ink: #e7ecf3; --cp-muted: #8b94a7; --cp-line: #262a33; --cp-accent: #9d7bff; --cp-stage: #1c1e24; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--cp-stage); color: var(--cp-ink); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.cp { position: fixed; inset: 0; display: flex; flex-direction: column; }
+.cp-bar { flex: none; display: flex; align-items: center; min-height: 0; background: var(--cp-bg); border-bottom: 1px solid var(--cp-line); }
+.cp-bar #collabbar:empty { display: none; }
+.cp-bar #collabbar { flex: 1; min-width: 0; }
+.cp-fallback { display: flex; align-items: center; gap: 10px; padding: 6px 12px; flex: 1; min-width: 0; }
+.cp-fallback[hidden] { display: none; }
+.cp-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.cp-title svg { width: 16px; height: 16px; color: var(--cp-accent); }
+.cp-docname { color: var(--cp-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cp-status { color: var(--cp-muted); font-size: 12px; }
+.cp-sp { flex: 1; }
+.cp-btn { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--cp-line); background: transparent; color: var(--cp-ink); font: inherit; cursor: pointer; }
+.cp-btn:hover { border-color: var(--cp-accent); }
+.cp-btn svg { width: 14px; height: 14px; }
+.cp-stage { position: relative; flex: 1; min-height: 0; }
+.cp-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+.cp-card { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; padding: 24px; color: var(--cp-muted); background: var(--cp-stage); pointer-events: none; }
+.cp-card[hidden] { display: none; }
+.cp-card p { margin: 0; max-width: 42ch; }
+.cp-card small { display: block; margin-top: 4px; font-size: 12px; }
+.cp-ic { width: 28px; height: 28px; display: inline-block; }
+.cp-ic svg { width: 100%; height: 100%; }
+.cp-spin { animation: cp-spin 1.4s linear infinite; }
+.cp-warn { color: #d97706; }
+@keyframes cp-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .cp-spin { animation: none; } }

@@ -1,0 +1,18 @@
+Robutler shared app modules (library "shared")
+
+Third-party material inside lib/, kept under its own terms:
+
+- lib/vector/lucide-bodies.json: icon path data from Lucide (https://lucide.dev), ISC License,
+  Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT);
+  all other copyright for Lucide is held by Lucide Contributors 2022.
+- lib/vector/stock-assets.js: colour and asset packs generated from the open data sets it names in
+  its own header (for example Open Color, MIT, yeun/open-color). Each pack carries its licence name.
+- lib/craft-port/recipe/egui-font-licenses/*.txt: the licence texts of the fonts the egui toolkit
+  embeds (SIL Open Font License, Ubuntu Font Licence, Bitstream Vera, MIT). Texts only; no font
+  file is in this repository.
+
+Third-party PACKAGES are not in this repository. The library names them as peers in
+lib/library.json and every app frame loads them from their own libraries (npm/<package>),
+released from robutlerai/app-vendor under their own licences:
+yjs and lib0 (MIT, yjs with Robutler's reviewed patch), @hocuspocus/provider and
+@hocuspocus/common (MIT), @lifeomic/attempt (MIT).

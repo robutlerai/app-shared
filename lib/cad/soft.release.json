@@ -1,0 +1,45 @@
+{
+  "format": "reda.engine-release/1",
+  "engine": "reda-soft",
+  "crate": "reda-soft",
+  "abi": 1,
+  "module": {
+    "file": "reda_soft.wasm",
+    "sha256": "def352225acc80dc6629a1000d3709464fe8003c20c8da821cbfc3fdba5a99af",
+    "bytes": 1194644
+  },
+  "facade": {
+    "from": "crates/libs/reda-soft/web/",
+    "files": {
+      "soft-worker.mjs": {
+        "sha256": "1ed7cf3913545ab3ac4bf0b600ab156b690689f473ace11915e1d90f3e840a53",
+        "copied": "verbatim"
+      },
+      "soft-gpu.mjs": {
+        "sha256": "9a5d16002aedec9a2f25082afc9112efc5fdeec77b281c9d65df222fedb6b78b",
+        "upstream_sha256": "187f8553fcd2da4d1b1ecf542d3afc61b7e39c4e78dc49d04151b6d5a76b4c4f",
+        "copied": "two changes: its import of soft-worker.mjs carries ?v=4 (the app pin rule: an unpinned and a pinned URL of one module load two copies), and its fallback fetch names soft-gpu.wgsl.txt?v=2 (the page passes the kernels in any case)"
+      },
+      "soft-gpu.wgsl.txt": {
+        "sha256": "255e35aba8519c52d6bde772669ec4ff9b9c5b91df16914eb5119239a233f2a3",
+        "copied": "verbatim from soft-gpu.wgsl, renamed .txt because the app bundle carries WGSL as text"
+      }
+    }
+  },
+  "commit": "f85dcd5620d67e8275cb6a0f2a6a5922dba249cc",
+  "commits": {
+    "SOFT-CPU": "8d968801 (reda-soft, the CPU reference module; the hash on the SOFT-CPU lane branch)",
+    "SOFT-GPU": "16d77b5e, 61b88dc7, 1c9f590f, a5b3b3e6 (the WebGPU module, the verbs it certifies through, the live-view certificate row; the hashes on the SOFT-GPU lane branch, the 2026-11-08 build here)",
+    "FASHION": "3039716c (redrape stage), f6f67f1e (hood), 588bd385 (FASHION-LAND: skin_normal/1), f85dcd5620d67e8275cb6a0f2a6a5922dba249cc (FASHION-L1: torso piece stacking, a yoke over a back)"
+  },
+  "commitTitle": "FASHION-L1: a torso piece drafted in its own frame laid below the piece it is sewn to (a yoke over a back), on 588bd385 (FASHION-LAND: body through the cloth judged along the skin normal, skin_normal/1, against every covering layer of the part) on f6f67f1e (the hood) on 3039716c (the redrape stage)",
+  "landing": "landed in portal batch 3 (LAND-PORTAL), one copy for eda and fashion",
+  "build": "cargo build -p reda-soft --lib --target wasm32-unknown-unknown --profile release-wasm --offline (torrents003, the gate-9 tree /home/vs/lanes/fashion-l1-g9)",
+  "gate": "engines gate 9 green on the tree of f85dcd56 (wasm, clippy native+wasm, ci.sh fmt,soft,soft-gpu: CI_EXIT=0)",
+  "budgetBytes": 1500000,
+  "users": [
+    "eda (REDA, soft bodies in the Mechanical view: cables, flex tails, fabrics) through soft-engine.mjs",
+    "the fashion app: its live view through soft-engine.mjs; drape.mjs (the garment stages, GARMENT_MODULE pin) and pose-sim.mjs (soft-gpu.mjs on a real WebGPU adapter, else soft-worker.mjs) load these same files"
+  ],
+  "note": "ONE COPY (FASHION-L1, 2026-11-15, MPHYS-HARMONY condition): the only vendored reda-soft. Until then the fashion app carried its own newer build (fashion/reda_soft.wasm, f6f67f1e) and eda ran the 2026-11-08 build here (a5b3b3e6); both now run this one. Same ABI 1; every verb the 11-08 build answered is unchanged, and the newer verbs (garment, grid, gridNearest) are additive."
+}
