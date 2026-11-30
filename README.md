@@ -15,7 +15,20 @@ The shared modules of Robutler apps, released as the CASFS library `shared`.
 
 ## Releasing
 
-A release names one commit:
+Push a version tag. `.github/workflows/library-release.yml` checks the tree, then releases the tag to dev, staging and
+production in that order, through app-ci's `library-release.yml`. Staging and production each wait for the required
+reviewer of the GitHub Environment of that name. The portal reads the tagged commit from GitHub, checks every file and
+that every peer is already served, and only moves forward: a tag that is not newer than the ones the library was
+released from releases nothing.
+
+    git tag v1.2.0 && git push origin v1.2.0
+
+A platform admin can do the same from a terminal, one environment at a time:
+
+    robutler lib push shared --ref v1.2.0                                  # what the tag holds: files, peers, root
+    robutler lib release shared --ref v1.2.0 --expect-commit <sha>         # release it
+
+The operator's verb releases any commit, an older one included, and is how a first release reaches a new environment:
 
     ./infrastructure/admin.sh <env> lib shared <40-hex commit>            # dry run: files, peers, root
     ./infrastructure/admin.sh <env> lib shared <40-hex commit> --apply    # release

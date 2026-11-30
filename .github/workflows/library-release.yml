@@ -1,0 +1,55 @@
+# Releases the library `shared` when a version tag is pushed (v1.0.0, v1.2.0).
+#
+# This is one of Robutler's own libraries. The portal knows this repository by GitHub's numeric ids, recorded in the
+# portal's table of platform libraries, so nothing is stored here: each release uses GitHub's identity token for its
+# run. A tag goes to dev first, then to staging, then to production. Each job runs in the GitHub Environment of the
+# same name, so staging and production wait for that Environment's required reviewer.
+#
+# A release moves forward only: a tag that is not newer than the ones the library was released from releases nothing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node test/check.mjs
+
+  dev:
+    needs: check
+    permissions:
+      id-token: write
+      contents: read
+    uses: robutlerai/app-ci/.github/workflows/library-release.yml@v1
+    with:
+      library: shared
+      environment: dev
+
+  staging:
+    needs: dev
+    permissions:
+      id-token: write
+      contents: read
+    uses: robutlerai/app-ci/.github/workflows/library-release.yml@v1
+    with:
+      library: shared
+      environment: staging
+
+  production:
+    needs: staging
+    permissions:
+      id-token: write
+      contents: read
+    uses: robutlerai/app-ci/.github/workflows/library-release.yml@v1
+    with:
+      library: shared
+      environment: production
