@@ -3,11 +3,15 @@
   "name": "shared",
   "license": "LicenseRef-Robutler-Source-Available",
   "peers": {
+    "@colyseus/schema": "npm:@colyseus/schema@5.0.52",
+    "@colyseus/sdk": "npm:@colyseus/sdk@0.18.2",
+    "@colyseus/shared-types": "npm:@colyseus/shared-types@0.18.3",
     "@hocuspocus/common": "npm:@hocuspocus/common@3.1.4",
     "@hocuspocus/provider": "npm:@hocuspocus/provider@3.1.4",
     "@lifeomic/attempt": "npm:@lifeomic/attempt@3.1.0",
     "isomorphic.js": "npm:isomorphic.js@0.2.5",
     "lib0": "npm:lib0@0.2.117",
+    "msgpackr": "npm:msgpackr@2.1.4",
     "y-protocols": "npm:y-protocols@1.0.7",
     "yjs": "npm:yjs@13.6.30"
   }
