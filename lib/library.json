@@ -12,6 +12,7 @@
     "isomorphic.js": "npm:isomorphic.js@0.2.5",
     "lib0": "npm:lib0@0.2.117",
     "msgpackr": "npm:msgpackr@2.1.4",
+    "ws": "npm:ws@8.23.1+esm",
     "y-protocols": "npm:y-protocols@1.0.7",
     "yjs": "npm:yjs@13.6.30"
   }
