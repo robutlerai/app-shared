@@ -16,7 +16,7 @@
         "copied": "verbatim"
       },
       "soft-gpu.mjs": {
-        "sha256": "9a5d16002aedec9a2f25082afc9112efc5fdeec77b281c9d65df222fedb6b78b",
+        "sha256": "31dbb2e5b7e84d63f1c997bd292cd9338709f4615081a47c6d9e3444f47284b5",
         "upstream_sha256": "187f8553fcd2da4d1b1ecf542d3afc61b7e39c4e78dc49d04151b6d5a76b4c4f",
         "copied": "two changes: its import of soft-worker.mjs carries ?v=4 (the app pin rule: an unpinned and a pinned URL of one module load two copies), and its fallback fetch names soft-gpu.wgsl.txt?v=2 (the page passes the kernels in any case)"
       },

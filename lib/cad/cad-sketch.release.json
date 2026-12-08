@@ -21,6 +21,7 @@
       },
       "cad-sketch-worker.mjs": {
         "sha256": "7d5e1c96ca90093d076a6b64b4fe218e4214b857d7973677d4dc605f5624a1df",
+        "upstream_sha256": "7d5e1c96ca90093d076a6b64b4fe218e4214b857d7973677d4dc605f5624a1df",
         "copied": "one change: its import of cad-sketch-core.mjs carries ?v=1, the app pin rule (an unpinned and a pinned URL of one module load two copies)"
       }
     }
