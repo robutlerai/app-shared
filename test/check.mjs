@@ -15,9 +15,11 @@ const fail = (m) => { console.error(m); bad++ }
 const manifestText = readFileSync(join(LIB, 'library.json'), 'utf8')
 const m = JSON.parse(manifestText)
 if (m.format !== 'robutler.library/1' || m.name !== 'shared') fail('library.json: format/name')
+// A peer pin is the portal's form (lib/widgets/shared-lib-peers.ts NPM_PIN_RE): a version, an optional pre-release,
+// and an optional `+esm` label for a CommonJS package served pre-bundled as an ES module (ws is one).
 const sorted = Object.fromEntries(Object.keys(m.peers).sort().map((k) => [k, m.peers[k]]))
 if (JSON.stringify({ format: m.format, name: m.name, license: m.license, peers: sorted }, null, 2) + '\n' !== manifestText) fail('library.json: not canonical')
-for (const [pkg, pin] of Object.entries(m.peers)) if (!new RegExp(`^npm:${pkg.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}@\\d+\\.\\d+\\.\\d+$`).test(pin)) fail(`library.json: peer ${pkg}: ${pin}`)
+for (const [pkg, pin] of Object.entries(m.peers)) if (!new RegExp(`^npm:${pkg.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}@\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]+)?(\\+esm)?$`).test(pin)) fail(`library.json: peer ${pkg}: ${pin}`)
 const peerNames = Object.keys(m.peers)
 const VENDORED = new Set(['yjs', 'lib0', '@hocuspocus/provider', '@hocuspocus/common', '@lifeomic/attempt'])
 const appMapped = new Set()
