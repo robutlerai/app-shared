@@ -7,7 +7,7 @@
 import type * as chatParts from '../chat/index.js';
 import type { ChatSource, FrameHost, Info, Note, Refusal, Texts, Thread, UnsentStore } from '../chat/index.js';
 
-export const RAILS_VERSION: '3';
+export const RAILS_VERSION: '4';
 /** The chat parts at the pin the rail was written against: one copy for the rail and the app that loads it. */
 export const chat: typeof chatParts;
 
@@ -146,6 +146,8 @@ export interface PinsHandle {
   opened(): string | null;
   /** Placing mode: the next press on a place begins a thread there. `onDone` runs when the mode ends. */
   setPlacing(on: boolean, onDone?: () => void): void;
+  /** A new thread at a place the app names, without a press. False for a place or group that is not one, or a place with no rectangle now. */
+  begin(a: { grp: string; place: string }): boolean;
 }
 export function mountPins(into: Element, opts: PinsOptions): PinsHandle;
 export function packCards(items: Array<{ id: string; top: number; height: number }>, opts?: { gap?: number; active?: string | null; min?: number }): Array<{ id: string; top: number }>;
